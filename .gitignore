@@ -1,0 +1,34 @@
+# Dependencies / build
+node_modules/
+dist/
+
+# Secrets — NEVER commit real .env (constitution I, plan.md)
+.env
+.env.*
+!.env.example
+
+# Runtime data — WhatsApp LocalAuth session + SQLite db
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Bundled Chrome for Testing — binary/zip are ignored, .gitkeep preserved for clean clone
+services/gateway/chrome/*
+!services/gateway/chrome/.gitkeep
+
+# Logs / editor / OS noise
+*.log
+.DS_Store
+Thumbs.db
+coverage/
+# never ship a database built by a test run
+db/*.db
+db/*.db-wal
+db/*.db-shm
+
+# Run output — adversarial runs, transcripts and pass notes hold real patient messages and bot
+# replies. They are evidence for a review round, never part of a clinic deployment (2026-12-11).
+*.jsonl
+*-transcript.*
