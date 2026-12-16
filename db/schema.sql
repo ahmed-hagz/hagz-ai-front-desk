@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS clinic (
   holidays       TEXT    NOT NULL DEFAULT '[]',  -- JSON: [{date:'YYYY-MM-DD', to?:'YYYY-MM-DD', reason?}] one-off closures
   breaks         TEXT    NOT NULL DEFAULT '[]',  -- JSON: [{start:'HH:MM', end:'HH:MM', days?:['sun',...]}] daily breaks
   min_lead_minutes   INTEGER NOT NULL DEFAULT 0, -- same-day cutoff: a slot must start at least N minutes from now
+  alert_phone        TEXT NOT NULL DEFAULT '', -- the number the owner is alerted on; never the clinic's own line
   booking_horizon_days INTEGER NOT NULL DEFAULT 0  -- 0 = no limit; N = offer at most N days ahead
 );
 

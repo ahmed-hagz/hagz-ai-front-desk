@@ -11,6 +11,7 @@
  * Status flow: `pending` → `confirmed` → `cancelled` (data-model.md state machine). A cancelled
  * slot is free again; a `pending`/`confirmed` one is held.
  */
+import { engineNowMs } from "@ai-front-desk/contracts";
 import { randomUUID } from "node:crypto";
 import { getDbInstance, withImmediateTransaction } from "../db.js";
 import { doctorKey } from "../doctors.js";
@@ -340,7 +341,7 @@ function minutesBetween(from: string, to: string): number {
  * alone. The clinic is notified and the audit records the mark, so a patient who turns up late can
  * be put back to attended by the clinic's own button with both rows on the record.
  */
-export function sweepOverdueAppointments(clinicId: number, now: Date = new Date()): Appointment[] {
+export function sweepOverdueAppointments(clinicId: number, now: Date = new Date(engineNowMs())): Appointment[] {
   const db = getDbInstance();
   const clinic = db.prepare(`SELECT tz FROM clinic WHERE id = ?`).get(clinicId) as { tz?: string } | undefined;
   const nowLocal = naiveNowInClinic(clinic?.tz || "Africa/Cairo", now);

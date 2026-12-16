@@ -31,6 +31,7 @@ import { setHumanTakeover, getConversationState } from "../src/db/conversationSt
 import { parseTargetDate, sanitizeOfferedTimes } from "../src/flows.js";
 import { isFreshBookingIntent } from "../src/guards.js";
 import { bareYesChoice, missingSpecialtyMention, createApp } from "../src/server.js";
+import { setEngineNow } from "@ai-front-desk/contracts";
 import type { Express } from "express";
 
 const DAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
@@ -84,6 +85,9 @@ const say = async (clinicId: number, phone: string, text: string) => {
 };
 
 before(async () => {
+  // Pinned (2026-12-16): same-day fixture whose hours run out in the evening, so it went red or green
+  // with the wall clock. A fixed morning makes "today" a day with a full grid.
+  setEngineNow(new Date("2026-12-15T07:00:00Z"));
   await startLlmStub();
   getDbInstance();
   app = createApp();
@@ -104,6 +108,7 @@ before(async () => {
 });
 
 after(() => {
+  setEngineNow(null);
   resetDbInstance();
   llm?.close();
   rmSync(work, { recursive: true, force: true });
@@ -118,7 +123,10 @@ test("a bare yes books the day the bot asked about, not the day of the last list
   const offer = await say(clinic.id, phone, "2026-12-21");
   assert.match(offer, /21 ديسمبر|21 December/, `the bot asks about 21 December: ${offer}`);
 
-  const booked = await say(clinic.id, phone, "أيوه");
+  // 2026-12-15: a bare yes to a list asks which time, so the patient names the one they want.
+  const askedWhich = await say(clinic.id, phone, "أيوه");
+  assert.match(askedWhich, /أنهي وقت|which time/i, `a bare yes to a list asks which time: ${askedWhich}`);
+  const booked = await say(clinic.id, phone, "الساعة 9:00");
   assert.match(booked, /تم حجز موعدك|booked/, `the booking is written: ${booked}`);
   const mine = listAppointments({ clinicId: clinic.id }).filter((a) => a.phone.includes("1011"));
   assert.equal(mine.length, 1);
@@ -137,9 +145,13 @@ test("bareYesChoice takes the confirmed slot, and the offered list only when not
   assert.equal(confirmed?.source, "confirmation");
   assert.equal(confirmed?.slot.start_at, "2026-12-24T10:00:00", "the confirmed day wins over the recorded list");
 
+  // 2026-12-15: a bare yes no longer takes the first of a list — that is the defect that booked
+  // 5:00 for a patient who asked for 5:30. A list is a question; one offered time is a choice.
   const fromList = bareYesChoice("choosing_slot", undefined, { day: "2026-12-24", times: ["09:00", "09:20"] }, clinic, "د. الاختبار", "أيوه");
-  assert.equal(fromList?.source, "offered");
-  assert.equal(fromList?.slot.start_at, "2026-12-24T09:00:00", "with no confirmation open, the first offered time");
+  assert.equal(fromList, null, "a list of times is a question, not a choice");
+  const single = bareYesChoice("choosing_slot", undefined, { day: "2026-12-24", times: ["09:00"] }, clinic, "د. الاختبار", "أيوه");
+  assert.equal(single?.source, "offered");
+  assert.equal(single?.slot.start_at, "2026-12-24T09:00:00", "one offered time is the choice");
 
   assert.equal(bareYesChoice("choosing_slot", undefined, { day: "2026-12-24", times: ["09:00"] }, clinic, "د. الاختبار", "مش عارف"), null);
 });
@@ -160,7 +172,10 @@ test("a stated day is honoured end to end, and the yes books that day", async ()
   await say(clinic.id, phone, "عايز أحجز مع د. الاختبار");
   const stated = await say(clinic.id, phone, "لأ أنا عايز الأحد 20 ديسمبر الساعة 10");
   assert.match(stated, /20 ديسمبر|20 December/, `the reply is about the day the patient named: ${stated}`);
-  const booked = await say(clinic.id, phone, "أيوه");
+  // 2026-12-15: a bare yes to a list asks which time; the patient names one and that day is booked.
+  const askedWhich = await say(clinic.id, phone, "أيوه");
+  assert.match(askedWhich, /أنهي وقت|which time/i, `a bare yes to a list asks which time: ${askedWhich}`);
+  const booked = await say(clinic.id, phone, "الساعة 9:00");
   assert.match(booked, /تم حجز موعدك|booked/, `the booking is written: ${booked}`);
   const mine = listAppointments({ clinicId: clinic.id }).filter((a) => a.phone.includes("1012"));
   assert.equal(mine.length, 1);
@@ -250,7 +265,13 @@ test("a bare yes with no name is finished by the name, without a second yes", as
   propose = { start_at: "2026-12-21T11:00:00", end_at: "2026-12-21T11:20:00" };
   patientName = null;
   await say(clinic.id, phone, "عايز أحجز مع د. الاختبار");
-  const askedName = await say(clinic.id, phone, "أيوه");
+  // 2026-12-15: a bare yes to a list of times asks which one, so the patient names a time from that
+  // list first; the name question comes next and finishes it, which is what this test is about.
+  const offeredDay = (getConversationState(phone, clinic.id)?.context as { offeredSlots?: { day?: string } })
+    ?.offeredSlots?.day;
+  const askedWhich = await say(clinic.id, phone, "أيوه");
+  assert.match(askedWhich, /أنهي وقت|which time/i, `a bare yes to a list asks which time: ${askedWhich}`);
+  const askedName = await say(clinic.id, phone, "الساعة 9:00");
   assert.match(askedName, /اسم حضرتك|your name/i, `the name is asked for: ${askedName}`);
   assert.equal(listAppointments({ clinicId: clinic.id }).filter((a) => a.phone.includes("1017")).length, 0, "nothing written yet");
 
@@ -258,7 +279,10 @@ test("a bare yes with no name is finished by the name, without a second yes", as
   assert.match(done, /تم حجز موعدك|booked/, `the name completes the booking: ${done}`);
   const mine = listAppointments({ clinicId: clinic.id }).filter((a) => a.phone.includes("1017"));
   assert.equal(mine.length, 1);
-  assert.equal(mine[0].start_at, "2026-12-21T11:00:00");
+  // The time the patient named, on the day the engine offered it: a bare yes no longer reaches into
+  // the model's proposal (2026-12-15). The day is asserted in full, so a right time on the wrong day
+  // cannot pass.
+  assert.equal(mine[0].start_at, `${offeredDay}T09:00:00`, `the time the patient named, on the day offered: ${mine[0].start_at}`);
   assert.equal(mine[0].name, "أحمد حسن");
   patientName = "سارة علي";
 });
@@ -289,7 +313,11 @@ test("a first offered time taken between the refusal and the yes is re-offered, 
     status: "confirmed",
   });
 
-  const answer = await say(clinic.id, phone, "أيوه");
+  // 2026-12-15: the yes over a list asks which time; the patient names the first time the bot
+  // offered, and that is the one that went in the meantime. Nothing is swapped for the next one.
+  const askedWhich = await say(clinic.id, phone, "أيوه");
+  assert.match(askedWhich, /أنهي وقت|which time/i, `a bare yes to a list asks which time: ${askedWhich}`);
+  const answer = await say(clinic.id, phone, "الساعة 9:00");
   assert.match(answer, /اتحجز قبل رسالتك|was taken a moment ago/, `the yes says the time went: ${answer}`);
   assert.equal(
     listAppointments({ clinicId: clinic.id }).filter((a) => a.phone.includes("1018")).length,

@@ -65,6 +65,71 @@ export function cloudTextRequest(opts: CloudSendOptions): { url: string; init: R
   } };
 }
 
+/** A template message: the only message type Meta allows outside the 24-hour window (2026-12-16). */
+export interface CloudTemplateOptions extends Omit<CloudSendOptions, "text"> {
+  name: string;
+  language: string;
+  /** One value per {{n}} in the approved body, in order. */
+  values: string[];
+}
+
+export function cloudTemplateRequest(opts: CloudTemplateOptions): { url: string; init: RequestInit } {
+  const token = opts.accessToken;
+  if (!token) throw new Error("a clinic Cloud API token is required");
+  const version = opts.apiVersion ?? process.env.META_GRAPH_VERSION ?? "v26.0";
+  const url = `https://graph.facebook.com/${version}/${opts.phoneNumberId}/messages`;
+  return { url, init: {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      messaging_product: "whatsapp",
+      recipient_type: "individual",
+      to: opts.to.replace(/\D/g, ""),
+      type: "template",
+      template: {
+        name: opts.name,
+        language: { code: opts.language },
+        components: opts.values.length
+          ? [{ type: "body", parameters: opts.values.map((text) => ({ type: "text", text })) }]
+          : [],
+      },
+    }),
+  } };
+}
+
+/** The same credential refusals as a text send, then the template request. */
+export interface ClinicCloudTemplate extends Omit<ClinicCloudSend, "text"> {
+  name: string;
+  language: string;
+  values: string[];
+}
+
+export function clinicCloudTemplateRequest(opts: ClinicCloudTemplate): { url: string; init: RequestInit } {
+  if (!opts.credentials) throw new CloudCredentialsMissingError(opts.clinic);
+  if (opts.credentials.phoneNumberId !== opts.routedPhoneNumberId) {
+    throw new CloudCredentialMismatchError(opts.clinic);
+  }
+  return cloudTemplateRequest({
+    phoneNumberId: opts.credentials.phoneNumberId,
+    to: opts.to,
+    accessToken: opts.credentials.accessToken,
+    name: opts.name,
+    language: opts.language,
+    values: opts.values,
+  });
+}
+
+export async function sendClinicCloudTemplate(opts: ClinicCloudTemplate): Promise<void> {
+  const request = clinicCloudTemplateRequest(opts);
+  assertLiveTransportRuntime();
+  assertLiveRecipient(opts.to);
+  const res = await fetch(request.url, request.init);
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(`Cloud API template send failed: ${res.status} ${detail.slice(0, 200)}`);
+  }
+}
+
 export async function sendCloudText(opts: CloudSendOptions): Promise<void> {
   assertLiveTransportRuntime();
   assertLiveRecipient(opts.to);

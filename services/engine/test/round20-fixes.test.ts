@@ -176,7 +176,11 @@ test("a real name the model extracted is still used", async () => {
   propose = { start_at: `${shift(today(), 3)}T14:00:00`, end_at: `${shift(today(), 3)}T14:20:00` };
   patientName = "منى إبراهيم";
   try {
-    const first = await say(clinic.id, phone, `عايز أحجز يوم ${shift(today(), 3)} مع د. النور`);
+    // The patient's own message now carries the time (2026-12-15). A slot only the model proposed
+    // is not a choice: a booking needs a time the patient named, or one time the bot printed that
+    // the patient affirmed. This test is about the model's extracted name being used, so the time
+    // comes from the patient and the name still comes from the model.
+    const first = await say(clinic.id, phone, `عايز أحجز يوم ${shift(today(), 3)} الساعة 2 مع د. النور`);
     assert.doesNotMatch(first, /اسم حضرتك|محتاج بس الاسم/, `the model's name is not asked for again: ${first}`);
     const rows = mine(clinic.id, phone);
     assert.equal(rows.length, 1, `the booking carries it: ${first}`);

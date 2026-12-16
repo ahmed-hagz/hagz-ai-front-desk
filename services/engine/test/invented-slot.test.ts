@@ -26,6 +26,7 @@ import { getClinic, upsertClinic } from "../src/db/clinic.js";
 import { getConversationState } from "../src/db/conversationState.js";
 import { listAppointments } from "../src/db/appointment.js";
 import { createApp } from "../src/server.js";
+import { setEngineNow } from "@ai-front-desk/contracts";
 import { listAvailableSlots } from "../src/booking.js";
 
 const work = mkdtempSync(path.join(tmpdir(), "afd-invented-"));
@@ -85,12 +86,16 @@ function send(app: ReturnType<typeof createApp>, phone: string, text: string) {
 }
 
 before(async () => {
+  // Pinned (2026-12-16): this fixture needs several bookable hours TODAY, so it went red once the
+  // afternoon ran out of slots. A fixed morning makes "today" a day with a full grid.
+  setEngineNow(new Date("2026-12-15T07:00:00Z"));
   await startLlmStub();
   process.env.LLM_BASE_URL = `http://127.0.0.1:${(llm!.address() as AddressInfo).port}`;
   upsertClinic({ name: "عيادة الاستمرارية", address: "شارع", working_hours: WORKING, slot_minutes: 30, doctors: [{ name: "طبيب العيادة", specialty: "عام" }], tz: "Africa/Cairo" });
 });
 
 after(() => {
+  setEngineNow(null);
   resetDbInstance();
   if (llm) llm.close();
   rmSync(work, { recursive: true, force: true });

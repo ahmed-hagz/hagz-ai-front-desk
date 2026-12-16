@@ -80,6 +80,20 @@ export function stripTitle(name: string): string {
 
 const FORBIDDEN_NORMALISED = new Set([...FORBIDDEN_WORDS].map(normalise));
 
+/**
+ * Filler and hedging words (2026-12-15 morning, verifier on final7): «مش عارف», «تمام كده», «معلش»
+ * were all accepted as patient names, so the clinic's list showed "I don't know" as a patient. A
+ * name does not contain any of these.
+ */
+const FILLER_WORDS = new Set([
+  // A yes word on its own is handled by YES_WORDS; these are the hedges that turn an answer into a
+  // sentence («مش عارف», «تمام كده», «معلش»), and a booking verb does the same («أيوه احجزه برضه»).
+  "مش", "معلش", "كده", "كدا", "برضه", "برضو", "عارف", "معرفش", "ماعرفش", "معلهش", "مهو", "بص",
+]);
+
+/** A verb of booking or confirming is never a name: «أيوه احجزه برضه» was written as a patient. */
+const BOOKING_VERB = /^(?:احجز|احجزه|احجزها|احجزلي|احجزلى|احجزوه|حجز|حجزه|حجزها|اكد|اكده|اكدها|سجل|سجله|سجلها)$/u;
+
 export function isValidPatientName(candidate: string | null | undefined): boolean {
   if (!candidate || typeof candidate !== "string") return false;
   // A title in front of the name is not part of it (2026-12-11 round 21): «د. أحمد» answered the
@@ -99,6 +113,14 @@ export function isValidPatientName(candidate: string | null | undefined): boolea
   // the name question. A yes word inside a real name is left alone («تمام الدين»).
   const whole = normalise(trimmed);
   if (YES_WORDS.has(whole)) return false;
+
+  // A filler, a hedge or a booking verb anywhere in the message makes the whole thing a sentence,
+  // not a name (2026-12-15). A yes word is allowed only at the front of a compound name that
+  // continues with a definite noun («تمام الدين»), which is how those names are written.
+  for (let i = 0; i < words.length; i += 1) {
+    const w = normalise(words[i]);
+    if (FILLER_WORDS.has(w) || BOOKING_VERB.test(w)) return false;
+  }
 
   // If ANY word is in the forbidden inquiries list, reject immediately
   for (const w of words) {

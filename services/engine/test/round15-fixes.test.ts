@@ -37,7 +37,11 @@ import {
 } from "../src/server.js";
 import type { Express } from "express";
 
-const DAY = "2026-12-15";
+// Two days ahead, never today (2026-12-15): with a fixed "today" this file passed all night and
+// failed at four in the afternoon, because the 10:00 slot it offers had already gone.
+const DAY = new Date(Date.parse(`${new Date().toISOString().slice(0, 10)}T00:00:00Z`) + 2 * 86_400_000)
+  .toISOString()
+  .slice(0, 10);
 const DAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 const WORKING = DAYS.reduce<Record<string, string[][]>>((acc, d) => {
   acc[d] = [["09:00", "18:00"]];
@@ -179,10 +183,13 @@ test("a refused time is recorded as offered, so accepting it books instead of lo
     .filter((t) => t !== "10:00");
   assert.ok(offered.length > 0, `the refusal offers other times: ${refused}`);
 
-  // The patient takes the first time the bot itself printed, the way a patient says yes: "أيوه".
-  // The model then proposes that time, and the engine has to recognise it as one it offered.
+  // 2026-12-15: a bare yes to a list of times asks which one, so the patient names the first time
+  // the bot printed. The model then proposes that time, and the engine has to recognise it as one it
+  // offered. Everything else in this test is unchanged.
   propose = "free";
-  const booked = await say(phone, "أيوه");
+  const askedWhich = await say(phone, "أيوه");
+  assert.match(askedWhich, /أنهي وقت|which time/i, `a bare yes to a list asks which time: ${askedWhich}`);
+  const booked = await say(phone, `الساعة ${offered[0]}`);
   assert.doesNotMatch(
     booked,
     /مش من اللي عرضته عليك|wasn't one of the times/,

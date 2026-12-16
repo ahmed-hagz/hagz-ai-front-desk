@@ -93,7 +93,7 @@ export function normalizeArabicLetters(text: string): string {
 
 /** A patient asking to start a booking: the one thing that reopens a chat staff had taken over. */
 const FRESH_BOOKING_INTENT =
-  /^(?:(?:عاوز|عايز|عايزه|عاوزة|اريد|محتاج|محتاجه|محتاجة)\s+(?:احجز|حجز|موعد|ميعاد)|احجزلي|احجزيلي|حجز جديد|حجز موعد|موعد جديد|بدء من جديد|ابدا من جديد|من الاول\s+[^\n]{0,20}?(?:احجز|حجز|موعد|ميعاد)|new booking|book (?:an )?appointment|i (?:want|need) to book|start over)/i;
+  /(?:(?:عاوز|عايز|عايزه|عاوزة|اريد|محتاج|محتاجه|محتاجة|نفسي|ابغى|ممكن)\s+(?:\S+\s+){0,3}?(?:احجز|حجز|موعد|ميعاد)|احجزل[يى]|احجزني|حجز جديد|حجز موعد|موعد جديد|بدء من جديد|ابدا من جديد|من الاول\s+[^\n]{0,20}?(?:احجز|حجز|موعد|ميعاد)|new booking|book (?:an )?appointment|i (?:want|need) to book|start over)/i;
 
 export function isFreshBookingIntent(text: string): boolean {
   return FRESH_BOOKING_INTENT.test(normalizeArabicLetters(text).toLowerCase());
@@ -238,7 +238,7 @@ export function escalateRepeatedComplaint(
  * Only the sentence carrying the claim is removed; the offer and the question stay.
  */
 const COMPLETION_CLAIM =
-  /(?:تم\s+(?:تعديل|حجز|تأكيد|إلغاء)\s*(?:الموعد|الحجز|حجزك|موعدك)?|your\s+(?:booking|appointment)\s+(?:has been|is)\s+(?:confirmed|booked|rescheduled|cancelled))/i;
+  /(?:تم\s+(?:تعديل|حجز|تأكيد|إلغاء)\s*(?:الموعد|الحجز|حجزك|موعدك)?|حجزتلك|حجزت\s+لك|حجز\s+لك\s+موعد|your\s+(?:booking|appointment)\s+(?:has been|is)\s+(?:confirmed|booked|rescheduled|cancelled)|I(?:'ve| have)?\s+booked)/i;
 
 export function stripFalseCompletionClaim(reply: string): string | null {
   const text = (reply ?? "").trim();

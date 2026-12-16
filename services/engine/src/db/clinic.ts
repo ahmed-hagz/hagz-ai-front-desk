@@ -82,6 +82,8 @@ export interface Clinic {
   address_en?: string | null;
   address: string;
   phone: string;
+  /** The owner's alert number. Empty means the clinic is not set up to be alerted. */
+  alert_phone: string;
   slug: string;
   status: ClinicStatus;
   plan: string | null;
@@ -127,6 +129,8 @@ export interface ClinicInput {
   breaks?: BreakWindow[];
   min_lead_minutes?: number;
   booking_horizon_days?: number;
+  /** The owner's alert number. Optional here: it is set with setClinicAlertPhone. */
+  alert_phone?: string;
 }
 
 /** Row as stored (JSON columns still TEXT). */
@@ -151,6 +155,7 @@ type ClinicRow = {
   breaks: string;
   min_lead_minutes: number;
   booking_horizon_days: number;
+  alert_phone: string;
 };
 
 /** Raised when a slug is already taken (FR-001). */
@@ -292,6 +297,9 @@ function rowFromInput(
     breaks: JSON.stringify(input.breaks ?? []),
     min_lead_minutes: input.min_lead_minutes ?? 0,
     booking_horizon_days: input.booking_horizon_days ?? 0,
+    // The owner's alert number is set through setClinicAlertPhone, not through onboarding yet, so an
+    // upsert carries whatever is there rather than clearing it (2026-12-16).
+    alert_phone: input.alert_phone ?? "",
   };
 }
 
@@ -317,6 +325,7 @@ function parseRow(row: ClinicRow | undefined): Clinic | null {
     holidays: parseJsonArray<Holiday>(row.holidays),
     breaks: parseJsonArray<BreakWindow>(row.breaks),
     min_lead_minutes: row.min_lead_minutes ?? 0,
+    alert_phone: (row as { alert_phone?: string }).alert_phone ?? "",
     booking_horizon_days: row.booking_horizon_days ?? 0,
   };
 }
@@ -333,6 +342,11 @@ function parseJsonArray<T>(raw: string | null | undefined): T[] {
 }
 
 /** Insert or replace the single clinic (id = 1). Returns the stored row. */
+/** Set the number the owner is alerted on. Empty clears it; there is no fallback number. */
+export function setClinicAlertPhone(clinicId: number, phone: string): void {
+  getDbInstance().prepare("UPDATE clinic SET alert_phone = ? WHERE id = ?").run(String(phone ?? "").trim(), clinicId);
+}
+
 export function upsertClinic(input: ClinicInput): Clinic {
   ensureClinicId();
   const db = getDbInstance();

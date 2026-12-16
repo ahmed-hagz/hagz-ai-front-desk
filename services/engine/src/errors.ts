@@ -51,3 +51,26 @@ export class EscalateError extends AppError {
 export function isEscalateError(err: unknown): err is EscalateError {
   return err instanceof EscalateError;
 }
+
+/**
+ * Raised when a write is attempted for a time the patient never chose (2026-12-15, final acceptance).
+ *
+ * A booking may only be written for a time the patient named in their own message, or for the one
+ * time the engine put on the table that the patient then agreed to. Anything else — a bare yes to a
+ * list of times, a name, a model's own pick of the first alternative — chooses nothing, and nothing
+ * is written. The caller asks which time instead.
+ */
+export class SlotChoiceRequiredError extends Error {
+  readonly slot: { start_at: string; end_at: string };
+  readonly offered: { day?: string; times?: string[] } | null;
+
+  constructor(
+    slot: { start_at: string; end_at: string },
+    offered?: { day?: string; times?: string[] } | null,
+  ) {
+    super(`no time was chosen in this conversation, so ${slot?.start_at ?? "?"} is not written`);
+    this.name = "SlotChoiceRequiredError";
+    this.slot = slot;
+    this.offered = offered ?? null;
+  }
+}

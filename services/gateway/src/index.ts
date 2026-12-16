@@ -5,9 +5,14 @@ import { readFileSync, writeFileSync, existsSync } from "node:fs";
 // Default beside the repo's data dir, not the container's /app path: on a manual install
 // /app does not exist, so every mapping write failed silently and reminders fell back to the
 // raw chat id. Compose sets PHONE_MAP_FILE explicitly to its volume path.
-const MAP_FILE =
-  process.env.PHONE_MAP_FILE ||
-  path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..", "data", "phone_to_chat.json");
+/** Resolved per call, not once at import: a test or a second clinic can point PHONE_MAP_FILE at its
+ * own file in the same process (2026-12-14). */
+function mapFile(): string {
+  return (
+    process.env.PHONE_MAP_FILE ||
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..", "data", "phone_to_chat.json")
+  );
+}
 export const phoneToChatId = new Map<string, string>();
 
 /**
@@ -27,16 +32,16 @@ export function isBlockedLiveRecipient(value: string): boolean {
 export function loadPhoneToChatMap(): void {
   if (automatedTestProcess && !process.env.PHONE_MAP_FILE) return;
   try {
-    if (existsSync(MAP_FILE)) {
-      const raw = readFileSync(MAP_FILE, "utf-8");
+    if (existsSync(mapFile())) {
+      const raw = readFileSync(mapFile(), "utf-8");
       const obj = JSON.parse(raw);
       for (const [k, v] of Object.entries(obj)) {
         if (typeof v === "string" && v) phoneToChatId.set(k, v);
       }
-      console.log(`[gateway] Loaded ${phoneToChatId.size} phone-to-chat mappings from ${MAP_FILE}`);
+      console.log(`[gateway] Loaded ${phoneToChatId.size} phone-to-chat mappings from ${mapFile()}`);
     }
   } catch (err) {
-    console.warn(`[gateway] Could not load ${MAP_FILE}:`, err);
+    console.warn(`[gateway] Could not load ${mapFile()}:`, err);
   }
 }
 
@@ -55,11 +60,11 @@ export function savePhoneChatMapping(phone: string, chatId: string): void {
     for (const [k, v] of phoneToChatId.entries()) {
       obj[k] = v;
     }
-    writeFileSync(MAP_FILE, JSON.stringify(obj, null, 2), "utf-8");
+    writeFileSync(mapFile(), JSON.stringify(obj, null, 2), "utf-8");
   } catch (err) {
     // Not fatal — the in-memory map still works for this process — but a silent failure here
     // means the mapping is lost on restart, so say where it failed instead of swallowing it.
-    console.warn(`[gateway] could not save the phone->chat map to ${MAP_FILE}:`, err instanceof Error ? err.message : err);
+    console.warn(`[gateway] could not save the phone->chat map to ${mapFile()}:`, err instanceof Error ? err.message : err);
   }
 }
 
@@ -98,12 +103,13 @@ import { normalizeMessage, normalizeMessageAsync, forwardToEngine, type WaMessag
 import { createGatewayClient, chatIdFromPhone, clearStaleLocks, type WhatsAppBus } from "./whatsapp.js";
 import { InboundFilter, PairingDetector } from "./receiveFilter.js";
 import { createOutboundGate, insideOutboundWindow, SEND_PATHS, type SendPath } from "./outboundWindow.js";
+import { logOutbound, maskRecipient } from "./logRecipient.js";
 import { assertLiveTransportRuntime, automatedTestProcess, isFixtureRecipient } from "./liveTransportPolicy.js";
 import { resolveSessionDir } from "./sessionPolicy.js";
 import { healthHandler } from "./health.js";
 import { z } from "zod";
 import { resolveClinicByPhoneNumberId, resolveCloudCredentials } from "./resolveClinic.js";
-import { sendClinicCloudText, verifyMetaSignature } from "./cloudApi.js";
+import { sendClinicCloudText, sendClinicCloudTemplate, verifyMetaSignature } from "./cloudApi.js";
 
 /** Meta Cloud API webhook verification query parameters (GET /webhook). */
 const metaVerifySchema = z.object({
@@ -374,19 +380,35 @@ export async function processMessage(
       console.log(`[gateway] media noted without download: type=${rawMsg.type} mime=${mediaMime ?? "unknown"}`);
     }
     const dto = await normalizeMessageAsync({ ...rawMsg, mediaBase64, mediaMime }, clinicId);
-    if (rawMsg.from) {
+    if (rawMsg.from && dto.phone) {
       savePhoneChatMapping(dto.phone, rawMsg.from);
     }
     if (rawMsg.chatId) {
       savePhoneChatMapping(dto.phone, rawMsg.chatId);
     }
-    const chatId = rawMsg.chatId || rawMsg.from || phoneToChatId.get(dto.phone) || chatIdFromPhone(dto.phone);
+    // A reply goes back to the chat this message came from, and nowhere else (2026-12-14 live: an
+    // outbound message landed in a different chat because the phone-to-chat map was stale). The map
+    // is a record of what we have seen, never a way to choose a destination.
+    const inboundChatId = replyTarget(rawMsg);
+    if (!inboundChatId) {
+      console.error(
+        `[gateway] REFUSED to reply: the inbound carries no chat id (clinic ${clinicId}, phone ${dto.phone || "unknown"})`,
+      );
+      return;
+    }
+    const chatId = inboundChatId;
+    const sendInChat = async (text: string): Promise<void> => {
+      assertReplyChat(inboundChatId, chatId);
+      if (!text || !text.trim()) throw new Error("empty_outbound_body");
+      // The recipient line is written once, by the sender that actually transmits.
+      await sendMessage(chatId, text);
+    };
     let replyText: string;
     // A slow model is a wait, not silence (2026-12-13): a 6-second provider turn left the patient
     // staring at nothing for twelve seconds before the handoff line. One short line while the real
     // answer is still being prepared.
     const slowAck = setTimeout(() => {
-      void sendMessage(chatId, SLOW_ACK).catch(() => {});
+      void sendInChat(SLOW_ACK).catch(() => {});
     }, SLOW_ACK_MS);
     try {
       const event: InternalEvent<MessageCreated> = { type: "message.created", payload: dto };
@@ -399,10 +421,34 @@ export async function processMessage(
       clearTimeout(slowAck);
     }
     if (replyText && replyText.trim().length > 0) {
-      await sendMessage(chatId, replyText);
+      await sendInChat(replyText);
     }
   } finally {
     if (wantsBytes) gatewayMediaInFlight--;
+  }
+}
+
+/**
+ * The only legal reply destination: the chat the inbound message itself came from.
+ *
+ * A saved phone→chat map, a seeded config value or a fuzzy browser lookup is a record of the past,
+ * not a destination (2026-12-14: a stale `data/phone_to_chat.json` entry sent a reply to another
+ * chat). `from` is the chat the message arrived in; `chatId` is the same conversation when present.
+ */
+export function replyTarget(rawMsg: { from?: string; chatId?: string }): string | null {
+  const from = typeof rawMsg.from === "string" ? rawMsg.from.trim() : "";
+  if (from) return from;
+  const chatId = typeof rawMsg.chatId === "string" ? rawMsg.chatId.trim() : "";
+  return chatId || null;
+}
+
+/** Refuse any send whose chat id did not come from an inbound of that same conversation. */
+export function assertReplyChat(inboundChatId: string | null, targetChatId: string): void {
+  if (!inboundChatId || !targetChatId || targetChatId !== inboundChatId) {
+    console.error(
+      `[gateway] REFUSED send: target ${targetChatId || "(empty)"} is not the inbound chat ${inboundChatId || "(none)"}`,
+    );
+    throw new Error("reply_chat_not_from_inbound");
   }
 }
 
@@ -526,6 +572,104 @@ export function allowsTestSender(from: unknown, allowedPhone: string, verifiedLi
 }
 
 /**
+ * The one WhatsApp sender. Every browser send — an inbound reply, a scheduler send, a retry —
+ * passes here, so the empty-body refusal and the recipient log cannot be bypassed by a new caller
+ * (2026-12-14: a message reached a patient with no body and no record of who received what).
+ */
+export function createBrowserSender(client: {
+  sendMessage: (chatId: string, text: string) => Promise<unknown>;
+}): (chatId: string, text: string) => Promise<void> {
+  return async (chatId: string, text: string): Promise<void> => {
+    // An empty message reached a real person on 2026-12-14. Nothing leaves without words.
+    if (!text || !String(text).trim()) {
+      console.error(`[gateway] REFUSED to send an empty body to ${maskRecipient(chatId)}`);
+      throw new Error("empty_outbound_body");
+    }
+    const testPhone = process.env.WA_TEST_ALLOW_ONLY;
+    if (testPhone !== undefined && !allowsTestSender(chatId, testPhone, process.env.WA_TEST_VERIFIED_LID)) return;
+    // Only the exact inbound chat or the exact target returned by the window gate arrives here.
+    // Do not redirect a permitted send through a saved/seeded mapping or a fuzzy browser lookup.
+    logOutbound(chatId, text, { path: "browser_transport" });
+    await client.sendMessage(chatId, text);
+  };
+}
+
+/**
+ * The live inbound pipeline: one raw WhatsApp message in, one gated reply out.
+ *
+ * This is the body of the `message` event. It is exported so the end-to-end harness can drive the
+ * production wiring instead of a lookalike (2026-12-14).
+ */
+export function createInboundPipeline(deps: {
+  guard: InboundFilter;
+  outbound: ReturnType<typeof createOutboundGate>;
+  account: () => string | undefined;
+  clinicId: () => number;
+  testReadyAt?: () => number;
+}): (rawMsg: WaMessage) => Promise<void> {
+  /**
+   * A message that arrives inside the per-chat reply cooldown is answered late, not dropped
+   * (2026-12-14). The cooldown exists so a burst cannot draw a burst of replies; it must not turn
+   * a patient's «؟» into silence. Only the newest pending message per chat is kept, so a burst
+   * still produces exactly one reply — the answer to the last thing the patient said.
+   */
+  const pending = new Map<string, { timer: NodeJS.Timeout; msg: WaMessage }>();
+  const retried = new WeakSet<WaMessage>();
+  const RETRY_DELAY_MS = 1_700; // REPLY_INTERVAL_MS (1.5s) plus margin
+
+  const run = async (incoming: WaMessage): Promise<void> => {
+    let rawMsg = incoming;
+    const allowed = process.env.WA_TEST_ALLOW_ONLY;
+    if (allowed !== undefined) {
+      if (!allowsTestSender(rawMsg.from, allowed, process.env.WA_TEST_VERIFIED_LID)) {
+        console.warn("[gateway] test inbound dropped: sender_not_allowlisted");
+        return;
+      }
+      const readyAt = deps.testReadyAt?.() ?? Infinity;
+      if (!Number.isFinite(rawMsg.timestamp) || rawMsg.timestamp! < readyAt) {
+        console.warn("[gateway] test inbound dropped: missing_or_pre_ready_timestamp");
+        return;
+      }
+      // A verified JID is bound to the allowlisted test phone, not a guessed contact number.
+      rawMsg = { ...rawMsg, phone: allowed, chatId: rawMsg.from };
+    }
+    const receivedAt = Number(rawMsg.timestamp) * 1000;
+    const account = deps.account();
+    if (!account || !insideOutboundWindow(receivedAt)) return;
+    const route = { clinic: deps.clinicId(), scope: `browser:${account}`, transport: "browser" as const };
+    if (process.env.WA_TEST_ALLOW_ONLY === undefined && rawMsg.from.endsWith("@lid")) {
+      // Store the verified chat identity on bookings made from hidden-number chats, rather
+      // than a guessed dialable alias the outbound gate correctly cannot authorize.
+      rawMsg = { ...rawMsg, phone: rawMsg.from };
+    }
+    const outcome = await handleInbound(rawMsg, deps.guard, async (target, text) => {
+      await deps.outbound.deliver({ clinic: route.clinic, route: deps.account() === account ? route : null,
+        recipient: target, path: "bot_reply", text });
+    }, (accepted) => { deps.outbound.remember(route, accepted.from, receivedAt); }).catch((err) => {
+      console.error("[gateway] failed to send reply:", err);
+      return { replySent: false as const, reason: "reply_failed" };
+    });
+    if (outcome && !outcome.replySent && outcome.reason === "rate-limited" && !retried.has(rawMsg)) {
+      const key = String(rawMsg.from);
+      const previous = pending.get(key);
+      if (previous) clearTimeout(previous.timer);
+      // The burst is answered as one message, in the patient's own words: nothing he said is lost
+      // because he said the rest of it half a second later.
+      const burst = previous ? `${previous.msg.body ?? ""} ${rawMsg.body ?? ""}`.trim() : rawMsg.body;
+      const merged: WaMessage = { ...rawMsg, body: String(burst ?? "").slice(-600) };
+      const timer = setTimeout(() => {
+        pending.delete(key);
+        retried.add(merged);
+        void run(merged);
+      }, RETRY_DELAY_MS);
+      pending.set(key, { timer, msg: merged });
+    }
+  };
+
+  return run;
+}
+
+/**
  * Express surface for the gateway's maintenance endpoints (US2 adds `/internal/send`).
  * Bound to loopback by the caller, so /qr can never be reached from outside the host
  * (research.md R2). `sendMessage` is injected so tests can record/assert sends and the
@@ -536,8 +680,9 @@ export function createGatewayApp(
   sendMessage: (chatId: string, text: string) => Promise<void>,
   clientInstance?: any,
   pairingTimeoutMs = 25_000,
-  outbound = createOutboundGate(":memory:", Date.now, async (route, to, text) => {
+  outbound = createOutboundGate(":memory:", Date.now, async (route, to, text, template) => {
     if (route.transport !== "browser") throw Error("Cloud transport not supplied");
+    if (template) throw Error("a template cannot go out on the browser transport");
     return sendMessage(to, text);
   }),
   browserScope = () => clientInstance?.info?.wid?._serialized as string | undefined,
@@ -664,8 +809,18 @@ export function createGatewayApp(
     const route = cloud ? pnid && cloudClinic ? { clinic: Number(cloudClinic.id), scope: `cloud:${pnid}`, transport: "cloud" as const } : null
       : account && configuredClinic ? { clinic: configuredClinic, scope: `browser:${account}`, transport: "browser" as const } : null;
     try {
+      // A template send carries its name, language and the values for each variable (2026-12-16). The
+      // wording lives in Meta's approved template, never in this request, so nothing here can invent
+      // reminder copy. A bare flag stays a flag: it is what the refusal tests exercise.
+      const template = body.template && typeof body.template === "object"
+        ? {
+            name: String(body.template.name ?? ""),
+            language: String(body.template.language ?? ""),
+            values: Array.isArray(body.template.values) ? body.template.values.map((v: unknown) => String(v ?? "")) : [],
+          }
+        : body.template !== undefined ? true : undefined;
       const result = await outbound.deliver({ clinic: clinicId, route, recipient: phone, path: source, text,
-        template: body.template !== undefined, testBlocked: testMode });
+        template, testBlocked: testMode });
       if (!result.ok) {
         // A sender that failed for a reason worth retrying (the transport threw, the provider was
         // down) answers 502 so the scheduler tries again next minute. A refusal that will never
@@ -676,7 +831,7 @@ export function createGatewayApp(
         res.status(permanent ? 403 : 502).json({ error: reason });
         return;
       }
-      res.json({ ok: true, ...(cloud ? {} : { targetChat: result.target }), transport: cloud ? "cloud" : "browser", sent: "text" });
+      res.json({ ok: true, ...(cloud ? {} : { targetChat: result.target }), transport: cloud ? "cloud" : "browser", sent: template && typeof template === "object" ? "template" : "text" });
     } catch {
       res.status(502).json({ error: "send_failed" });
     }
@@ -757,13 +912,24 @@ function main(): void {
   // (a `ready` with no QR in between) must NOT move it.
   const guard = new InboundFilter();
   const pairing = new PairingDetector();
-  const outbound = createOutboundGate(process.env.WA_OUTBOUND_DB_PATH || path.resolve(sessionDir, "outbound-proof.sqlite"), Date.now, async (route, to, text) => {
+  const outbound = createOutboundGate(process.env.WA_OUTBOUND_DB_PATH || path.resolve(sessionDir, "outbound-proof.sqlite"), Date.now, async (route, to, text, template) => {
     if (route.transport === "cloud") {
       // Each clinic sends on its own number id with its own token (2026-12-13). No credentials, or
       // credentials that do not own the number this reply was routed through, is a refusal: a
       // patient's confirmation must never leave on another clinic's number.
       const engineUrl = process.env.ENGINE_URL;
       const credentials = engineUrl ? await resolveCloudCredentials(route.clinic, engineUrl) : null;
+      if (template) {
+        return sendClinicCloudTemplate({
+          clinic: route.clinic,
+          routedPhoneNumberId: route.scope.slice("cloud:".length),
+          to,
+          name: template.name,
+          language: template.language,
+          values: template.values,
+          credentials,
+        });
+      }
       return sendClinicCloudText({
         clinic: route.clinic,
         routedPhoneNumberId: route.scope.slice("cloud:".length),
@@ -773,6 +939,7 @@ function main(): void {
       });
     }
     if (`browser:${browserAccount()}` !== route.scope) throw Error("WhatsApp account changed before delivery");
+    if (template) throw Error("a template cannot go out on the browser transport");
     return sendMessage(to, text);
   }, isBlockedLiveRecipient);
   let testReadyAtSeconds = Infinity;
@@ -798,36 +965,16 @@ function main(): void {
         console.error("[gateway] WhatsApp disconnected — re-pair via GET /qr");
       }
     },
-    onMessage: (rawMsg) => {
-      const allowed = process.env.WA_TEST_ALLOW_ONLY;
-      if (allowed !== undefined) {
-        if (!allowsTestSender(rawMsg.from, allowed, process.env.WA_TEST_VERIFIED_LID)) {
-          console.warn("[gateway] test inbound dropped: sender_not_allowlisted");
-          return;
-        }
-        if (!Number.isFinite(rawMsg.timestamp) || rawMsg.timestamp! < testReadyAtSeconds) {
-          console.warn("[gateway] test inbound dropped: missing_or_pre_ready_timestamp");
-          return;
-        }
-        // A verified JID is bound to the allowlisted test phone, not a guessed contact number.
-        rawMsg = { ...rawMsg, phone: allowed, chatId: rawMsg.from };
-      }
-      const receivedAt = Number(rawMsg.timestamp) * 1000;
-      const account = browserAccount();
-      if (!account || !insideOutboundWindow(receivedAt)) return;
-      const route = { clinic: gatewayClinicId(), scope: `browser:${account}`, transport: "browser" as const };
-      if (process.env.WA_TEST_ALLOW_ONLY === undefined && rawMsg.from.endsWith("@lid")) {
-        // Store the verified chat identity on bookings made from hidden-number chats, rather
-        // than a guessed dialable alias the outbound gate correctly cannot authorize.
-        rawMsg = { ...rawMsg, phone: rawMsg.from };
-      }
-      handleInbound(rawMsg, guard, async (target, text) => {
-        await outbound.deliver({ clinic: route.clinic, route: browserAccount() === account ? route : null,
-          recipient: target, path: "bot_reply", text });
-      }, (accepted) => { outbound.remember(route, accepted.from, receivedAt); }).catch((err) => {
-        console.error("[gateway] failed to send reply:", err);
-      });
-    },
+    // The inbound pipeline lives in one exported function so the production wiring and the
+    // end-to-end harness run the same code (2026-12-14): a harness that re-implements this is
+    // exactly how a green suite missed three live faults.
+    onMessage: createInboundPipeline({
+      guard,
+      outbound,
+      account: () => browserAccount(),
+      clinicId: () => gatewayClinicId(),
+      testReadyAt: () => testReadyAtSeconds,
+    }),
   };
 
   const { client, getQr, stopTimers } = createGatewayClient(sessionDir, bus);
@@ -837,13 +984,7 @@ function main(): void {
   };
 
   // One WhatsApp sender for BOTH inbound replies and the scheduler's /internal/send (US2).
-  const sendMessage = async (chatId: string, text: string): Promise<void> => {
-    const testPhone = process.env.WA_TEST_ALLOW_ONLY;
-    if (testPhone !== undefined && !allowsTestSender(chatId, testPhone, process.env.WA_TEST_VERIFIED_LID)) return;
-    // Only the exact inbound chat or the exact target returned by the window gate arrives here.
-    // Do not redirect a permitted send through a saved/seeded mapping or a fuzzy browser lookup.
-    await client.sendMessage(chatId, text);
-  };
+  const sendMessage = createBrowserSender(client);
 
   const app = createGatewayApp(getQr, sendMessage, client, undefined, outbound, browserAccount);
   const server = app.listen(port, bind, () => {

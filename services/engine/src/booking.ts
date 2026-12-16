@@ -1,3 +1,4 @@
+import { engineNowMs } from "@ai-front-desk/contracts";
 /**
  * Slot calculator + conflict check (T021, US1) — FR-003.
  *
@@ -273,7 +274,7 @@ export function buildDaySlots(
 }
 
 /** Current wall-clock in the clinic's timezone as a naive `YYYY-MM-DDTHH:MM:SS` string. */
-export function nowNaiveInZone(tz: string, at: Date = new Date()): string {
+export function nowNaiveInZone(tz: string, at: Date = new Date(engineNowMs())): string {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: tz,
     year: "numeric",
@@ -381,7 +382,7 @@ export function listAvailableSlots(
 ): Slot[] {
   if (!clinic) return [];
   const tz = clinic.tz || "Africa/Cairo";
-  const now = opts.now ?? new Date();
+  const now = opts.now ?? new Date(engineNowMs());
   const nowNaive = nowNaiveInZone(tz, now);
   if (!withinHorizon(clinic, day, nowNaive)) return [];
   const doctor = doctorFor(clinic, doctorName)?.name ?? doctorName ?? null;
@@ -464,7 +465,7 @@ export function revalidateSlot(
   if (!clinic) return false;
   const day = slot.start_at.slice(0, 10);
   const tz = clinic.tz || "Africa/Cairo";
-  const nowNaive = nowNaiveInZone(tz, opts.now ?? new Date());
+  const nowNaive = nowNaiveInZone(tz, opts.now ?? new Date(engineNowMs()));
   if (!withinHorizon(clinic, day, nowNaive)) return false;
   if (!isWallClockValid(slot.start_at, tz)) return false;
   const doctor = resolveDoctorName(clinic, doctorName) ?? doctorName ?? null;
@@ -500,7 +501,7 @@ export function slotGoneReason(
   if (!clinic) return "changed";
   const day = slot.start_at.slice(0, 10);
   const tz = clinic.tz || "Africa/Cairo";
-  const nowNaive = nowNaiveInZone(tz, opts.now ?? new Date());
+  const nowNaive = nowNaiveInZone(tz, opts.now ?? new Date(engineNowMs()));
   if (day < nowNaive.slice(0, 10)) return "past";
   // The time is still ahead; the clinic's own rules moved past it. Saying «عدّى خلاص» about a slot
   // later today was untrue (2026-12-11): the notice period was raised, or the booking horizon cut.

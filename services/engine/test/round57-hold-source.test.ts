@@ -400,11 +400,15 @@ test("after the chat is handed to staff, a name writes nothing", async () => {
   const rows = listAppointments({ clinicId: c.id }).filter((a) => a.phone === phone);
   assert.equal(rows.length, 0, `nothing is written after the handoff: ${JSON.stringify(rows)} / ${after}`);
 
-  // And nothing a later message types may write either (2026-12-13, parent).
+  // And nothing a later message types may write either — except an explicit request to book.
+  // 2026-12-14 (parent): «a request to book is a booking, whatever words it arrives in, and it may
+  // never end in «وصلت رسالتك، وفريق العيادة هيرد عليك»». A bare name stays inert above; a stated
+  // wish to book reopens the chat, and staff are told it did.
   const later = await say(c.id, phone, "طيب تمام، احجزني");
   const rowsLater = listAppointments({ clinicId: c.id }).filter((a) => a.phone === phone);
-  assert.equal(rowsLater.length, 0, `still nothing after a later message: ${JSON.stringify(rowsLater)} / ${later}`);
-  assert.match(later, /clinic team|فريق العيادة/i, `the chat stays with staff: ${later}`);
+  assert.equal(rowsLater.length, 0, `one request to book still writes nothing on its own: ${JSON.stringify(rowsLater)} / ${later}`);
+  assert.doesNotMatch(later, /وصلت رسالتك|فريق العيادة|clinic team/i, `a booking request is never the holding line: ${later}`);
+  assert.match(later, /[0-9٠-٩]|يناسبك|أنهي|مين|اسم/, `it moves the booking forward: ${later}`);
 });
 
 test("Arabic: a stated time in one message is honoured, not replaced by the offer list", async () => {

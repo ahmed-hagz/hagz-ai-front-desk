@@ -135,8 +135,11 @@ test("a bare yes books the first offered time, however often the model re-propos
   // Round 25: a re-offer after a refusal is anchored on the asked hour, not the start of the day.
   assert.ok(offered.length > 0 && offered.every((t) => t >= "10:00"), `the refusal re-offers from the asked hour: ${refused}`);
 
-  // The patient says yes again. The model still proposes 10:00; the engine must not care.
-  const booked = await say(clinic.id, phone, "أيوه");
+  // 2026-12-15: a bare yes to a list of times asks which one, so the patient names the first time
+  // the bot offered after the refusal. The model still proposes 10:00; the engine must not care.
+  const askedWhich = await say(clinic.id, phone, "أيوه");
+  assert.match(askedWhich, /أنهي وقت|which time/i, `a bare yes to a list asks which time: ${askedWhich}`);
+  const booked = await say(clinic.id, phone, `الساعة ${offered.find((t) => t > "10:00")}`);
   assert.match(booked, /تم حجز موعدك|Your appointment is booked/, `the booking is written: ${booked}`);
   const mine = listAppointments({ clinicId: clinic.id }).filter((a) => a.phone.includes("911"));
   assert.equal(mine.length, 1, "one appointment");

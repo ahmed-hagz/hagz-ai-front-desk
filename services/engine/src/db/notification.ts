@@ -72,7 +72,45 @@ export function createNotification(input: {
   at?: string;
 }): number | null {
   try {
-    const info = getDbInstance()
+    const db = getDbInstance();
+    const at = input.at ?? new Date().toISOString();
+    // One message, one row (2026-12-15, parent). Whatever path writes a row for an inbound message —
+    // urgent, promise, handoff, skipped, price — the clinic's queue shows that message once. A second
+    // row for the same text inside the same turn is merged into the first instead of inserted: the
+    // detail keys are added (so a later urgent marker is kept), and a later row with no reason never
+    // erases the reason the first one carried.
+    // Only the generic queue row is merged. Rows that describe a specific thing (a picture, a file,
+    // a booking) are their own events even when the wording repeats.
+    if (input.kind === "skipped" && input.phone && input.message) {
+      const since = new Date(Date.parse(at) - 2 * 60_000).toISOString();
+      const prior = db
+        .prepare(
+          `SELECT id, detail FROM notification
+            WHERE clinic_id = ? AND phone = ? AND message = ? AND created_at >= ?
+            ORDER BY id ASC LIMIT 1`,
+        )
+        .get(input.clinic_id, input.phone, input.message, since) as { id: number; detail: string | null } | undefined;
+      if (prior) {
+        const before = (() => {
+          try {
+            return JSON.parse(String(prior.detail ?? "{}")) as Record<string, unknown>;
+          } catch {
+            return {} as Record<string, unknown>;
+          }
+        })();
+        const merged: Record<string, unknown> = { ...before, ...(input.detail ?? {}) };
+        if (!(input.detail as { reason?: unknown } | null | undefined)?.reason && before.reason) {
+          merged.reason = before.reason;
+        }
+        db.prepare("UPDATE notification SET detail = ?, bot_reply = COALESCE(?, bot_reply) WHERE id = ?").run(
+          Object.keys(merged).length ? JSON.stringify(merged) : null,
+          input.bot_reply ?? null,
+          prior.id,
+        );
+        return prior.id;
+      }
+    }
+    const info = db
       .prepare(
         `INSERT INTO notification (clinic_id, kind, phone, patient_name, message, bot_reply, detail, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -85,7 +123,7 @@ export function createNotification(input: {
         input.message ?? null,
         input.bot_reply ?? null,
         input.detail ? JSON.stringify(input.detail) : null,
-        input.at ?? new Date().toISOString(),
+        at,
       );
     return Number(info.lastInsertRowid);
   } catch {

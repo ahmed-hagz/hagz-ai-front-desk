@@ -1,5 +1,5 @@
 import { isValidPatientName } from "./nameValidator.js";
-import { isFreshBookingIntent } from "./guards.js";
+import { isBareYes, isFreshBookingIntent } from "./guards.js";
 /**
  * Conversation state machine (T022, US1) — the booking flow (FR-03, FR-05).
  *
@@ -22,6 +22,9 @@ import { isFreshBookingIntent } from "./guards.js";
  */
 import { type LlmReply, type LlmSlot, LLM_MIN_CONFIDENCE } from "./llm.js";
 import { dateLabel } from "./dateLabel.js";
+import { choiceTrace } from "./choiceTrace.js";
+import { isAffirmative, namesClockTime, parseTargetDate } from "./flows.js";
+import { engineNowMs } from "@ai-front-desk/contracts";
 
 export type ConversationStateValue =
   | "welcome"
@@ -32,8 +35,67 @@ export type ConversationStateValue =
   | "done"
   | "escalate";
 
+/** How the patient came to choose a time. */
+export type SlotChoiceSource = "named" | "affirmed";
+
+/**
+ * The time the patient actually chose, and how they chose it (2026-12-15, final acceptance).
+ *
+ * This is the only thing a write may be for. `named` means the patient wrote the time in their own
+ * message; `affirmed` means the engine put exactly one time on the table and the patient agreed to
+ * it. A list of times that the patient answered with a bare yes, or a name, or a model's own pick of
+ * the first alternative, chooses nothing — and the record stays empty so the write cannot happen.
+ */
+export interface ChosenSlot {
+  start_at: string;
+  end_at: string;
+  source: SlotChoiceSource;
+}
+
+/**
+ * Does the patient's own message name this clock time? «5:30», «5.30», «الساعة 17:30», «6 المغرب».
+ * Used only to label the record `named`; the record itself is set by the machine.
+ */
+function messageNamesClock(message: string, startAt: string): boolean {  const hhmm = String(startAt ?? "").slice(11, 16);
+  if (!/^\d{2}:\d{2}$/.test(hhmm)) return false;
+  const [h, m] = hhmm.split(":");
+  const t = String(message ?? "").replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)));
+  // Both spellings of the hour: «15:00» and «3 العصر» are the same time to a patient.
+  const hours = [...new Set([String(Number(h)), String(Number(h) % 12 || 12)])];
+  for (const hh of hours) {
+    if (new RegExp(`(?:^|[^\\d])0?${hh}\\s*[:.]\\s*${m}(?!\\d)`).test(t)) return true;
+    if (m === "00") {
+      if (new RegExp(`(?:الساعة|الساعه|at)\\s*0?${hh}(?![:.\\d])`, "i").test(t)) return true;
+      if (
+        new RegExp(
+          // «3 بعد الضهر» is the same three o'clock as «3 العصر» (2026-12-16): the period word may be
+          // preceded by «بعد», and without that the choice was never recorded, so the accepted time was
+          // forgotten on the name turn.
+          `(?:^|[^\\d])0?${hh}\\s*(?:بعد\\s*)?(?:المغرب|العصر|الضهر|الظهر|بالليل|بالعشية|الصبح|صباح|مساء|am|pm)`,
+          "i",
+        ).test(t)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** `named` when the patient's own message carries this clock time, `affirmed` otherwise. */
+export function choiceSourceFor(message: string, slot: { start_at?: string }): SlotChoiceSource {
+  return messageNamesClock(message, String(slot?.start_at ?? "")) ? "named" : "affirmed";
+}
+
+/** Does the patient's own message name this clock time? Exported for the one recorder. */
+export function patientNamedThisClock(message: string, startAt: string): boolean {
+  return messageNamesClock(String(message ?? ""), String(startAt ?? ""));
+}
+
 export interface ConversationContext {
   proposedSlot?: LlmSlot;
+  /** The time the patient chose. `commitBooking` writes nothing else (2026-12-15). */
+  chosenSlot?: ChosenSlot;
   reason?: string | null;
   name?: string;
   phone?: string;
@@ -155,7 +217,7 @@ export class Conversation {
 
   constructor(opts: ConversationOptions) {
     this.llm = opts.llm;
-    this.now = opts.now ?? (() => new Date());
+    this.now = opts.now ?? (() => new Date(engineNowMs()));
     this.staleAfterMs = opts.staleAfterMs ?? 30 * 60_000;
     this.validateSlot = opts.validateSlot;
     this.patientAccepted = opts.patientAccepted;
@@ -239,6 +301,119 @@ export class Conversation {
 
   get state(): ConversationStateValue {
     return this.stateValue;
+  }
+
+  /**
+   * Record the time the patient chose, at the moment the machine accepts it (2026-12-15).
+   *
+   * The record is what `commitBooking` reads, so it has to be set wherever a slot becomes the
+   * patient's — and it has to be persisted with the rest of the context, or a restart, a resume or a
+   * name given on the next turn would find nothing to write and drop a booking the patient made.
+   */
+  recordChoice(slot: NonNullable<LlmSlot>, message: string, source: SlotChoiceSource): boolean {
+    const said = String(message ?? "");
+    const before = this.context.chosenSlot ?? null;
+    // No message, no record (2026-12-15). The record is written only from the patient's own words
+    // for this turn: "named" needs the message to carry that clock time, "affirmed" needs the
+    // message to be an affirmation. The model's text is never evidence.
+    const namedHere = messageNamesClock(said, slot.start_at);
+    const ok = source === "named" ? namedHere : this.isAffirmation(said);
+    if (!ok || !said.trim()) {
+      choiceTrace("write-refused", {
+        where: "conversation.handle",
+        slot: slot.start_at,
+        askedSource: source,
+        message: said,
+        reason: !said.trim()
+          ? "no patient message for this turn"
+          : source === "named"
+            ? "the message does not name that time"
+            : "the message is not an affirmation",
+        recordBefore: before?.start_at ?? null,
+      });
+      return false;
+    }
+    this.context.chosenSlot = { start_at: slot.start_at, end_at: slot.end_at, source };
+    choiceTrace("write", {
+      where: "conversation.handle",
+      slot: slot.start_at,
+      source,
+      from: source === "named" ? "patient's words" : "affirmation of one offered time",
+      message: said,
+      recordBefore: before?.start_at ?? null,
+    });
+    return true;
+  }
+
+  /** A message that affirms one time already on the table. */
+  private isAffirmation(message: string): boolean {
+    const said = String(message ?? "").trim();
+    if (!said) return false;
+    return isBareYes(said) || namesClockTime(said) || isAffirmative(said);
+  }
+
+
+  /**
+   * The patient is being shown a fresh list: nothing is chosen until they pick one.
+   *
+   * A request the patient named is theirs, and a message that names no time and no day cannot
+   * release it (2026-12-15, parent). A re-ask to book, a re-offer or a model reply used to wipe a
+   * held 6 PM and offer tonight's last slot instead. Clearing is only correct when the patient
+   * changes what they want, or the slot is genuinely gone; the refusal is traced so the next run
+   * shows which caller tried.
+   */
+  clearChoice(): boolean {
+    const chosen = this.context.chosenSlot;
+    if (chosen) {
+      const said = String(this.context.lastRaw ?? "");
+      const namesSomething = namesClockTime(said) || !!parseTargetDate(said, "Africa/Cairo")?.date;
+      if (chosen.source === "named" && !namesSomething && chosen.start_at >= new Date(engineNowMs()).toISOString().slice(0, 16)) {
+        choiceTrace("clear-refused", {
+          where: "conversation",
+          slot: chosen.start_at,
+          source: chosen.source,
+          message: said,
+        });
+        return false;
+      }
+      choiceTrace("clear", {
+        where: "conversation",
+        slot: chosen.start_at,
+        source: chosen.source,
+        message: said,
+      });
+    }
+    this.context.chosenSlot = undefined;
+    return true;
+  }
+
+  /** `named` when the patient's own message carries this clock time, `affirmed` otherwise. */
+  private choiceSource(slot: NonNullable<LlmSlot>, message: string): SlotChoiceSource {
+    return messageNamesClock(message, slot.start_at) ? "named" : "affirmed";
+  }
+
+  /**
+   * May this slot be recorded as the patient's choice (2026-12-15)?
+   *
+   * Only two things make a choice: a time in the patient's own message, or their agreement to the
+   * ONE time the bot had put in front of them. The message they are answering is the bot's previous
+   * reply — not this turn's, which the model wrote after seeing their answer. A reply that printed
+   * several times was a question, and a yes to a question does not pick one; a hold recovered after
+   * a glitch is the engine's guess, not the patient's choice.
+   */
+  private patientChose(slot: NonNullable<LlmSlot>, message: string): boolean {
+    if (messageNamesClock(message, slot.start_at)) return true;
+    if (!(this.patientAccepted?.(message) ?? true)) return false;
+    const assistants = this.msgs.filter((m) => m.role === "assistant" && String(m.content ?? "").trim());
+    const answered = assistants[assistants.length - 2];
+    if (!answered) return false;
+    const clocks = new Set<string>();
+    for (const m of String(answered.content).matchAll(/(\d{1,2})\s*[:.]\s*(\d{2})/g)) {
+      clocks.add(`${String(Number(m[1])).padStart(2, "0")}:${m[2]}`);
+    }
+    // The bot printed nothing (a plain «حاضر»): one held slot was the only thing on the table.
+    if (clocks.size === 0) return true;
+    return clocks.size === 1 && messageNamesClock(String(answered.content), slot.start_at);
   }
 
   get committedWrite(): boolean {
@@ -378,6 +553,12 @@ export class Conversation {
           if (reply.slot && this.acceptsSlot(reply.slot)) {
             this.context.proposedSlot = reply.slot;
             this.context.reason = reply.reason;
+            // The patient named this time in their own message: it is their choice from the moment
+            // the machine accepts it, so a name that completes it later has something to stand on
+            // (2026-12-15). A time only the model proposed records nothing.
+            if (this.patientNamedTime?.(message) && messageNamesClock(message, reply.slot.start_at)) {
+              this.recordChoice(reply.slot, message, "named");
+            }
             // If the single turn already has user name/confirmation, commit
             if (this.context.name || reply.patient_name) {
               if (reply.patient_name && !this.context.name) {
@@ -387,6 +568,7 @@ export class Conversation {
                 this.stateValue = "confirming";
                 return this.confirmSlotReply(reply, reply.slot);
               }
+              this.recordChoice(reply.slot, message, this.choiceSource(reply.slot, message));
               await this.commit?.(this.context);
               this.didWrite = true;
               this.stateValue = "done";
@@ -401,6 +583,9 @@ export class Conversation {
         if (reply.slot && this.acceptsSlot(reply.slot)) {
           this.context.proposedSlot = reply.slot;
           this.context.reason = reply.reason;
+          if (this.patientNamedTime?.(message) && messageNamesClock(message, reply.slot.start_at)) {
+            this.recordChoice(reply.slot, message, "named");
+          }
           if (reply.action === "book-something" && (this.context.name || reply.patient_name)) {
             if (reply.patient_name && !this.context.name) {
               this.context.name = reply.patient_name;
@@ -409,6 +594,13 @@ export class Conversation {
               this.stateValue = "confirming";
               return this.confirmSlotReply(reply, reply.slot);
             }
+            // A time the model proposes is not the patient's choice (2026-12-15): only a time they
+            // named, or the one time the bot offered that they affirmed in so many words, is.
+            if (!this.patientChose(reply.slot, message)) {
+              this.stateValue = "confirming";
+              return this.confirmSlotReply(reply, reply.slot);
+            }
+            this.recordChoice(reply.slot, message, this.choiceSource(reply.slot, message));
             await this.commit?.(this.context);
             this.didWrite = true;
             this.stateValue = "done";
@@ -433,11 +625,13 @@ export class Conversation {
         } else if (reply.action === "book-something") {
           // Explicit second confirmation received (FR-05) — commit.
           const candidateSlot = reply.slot || this.context.proposedSlot;
-          if (candidateSlot && this.acceptsSlot(candidateSlot)) {
+          if (candidateSlot && this.acceptsSlot(candidateSlot) && this.patientChose(candidateSlot, message)) {
             this.context.proposedSlot = candidateSlot;
             if (reply.patient_name && !this.context.name) {
               this.context.name = reply.patient_name;
             }
+            // The patient said yes to the one time the engine was asking about: that is the choice.
+            this.recordChoice(candidateSlot, message, this.choiceSource(candidateSlot, message));
             await this.commit?.(this.context);
             this.didWrite = true;
             this.stateValue = "done";
@@ -458,7 +652,12 @@ export class Conversation {
           // question they never answered. In this state the write needs the patient's own yes, or a
           // time they stated themselves.
           const acceptedByPatient = this.patientAccepted ? this.patientAccepted(message) : true;
-          if (candidateSlot && acceptedByPatient && this.acceptsSlot(candidateSlot)) {
+          if (
+            candidateSlot &&
+            acceptedByPatient &&
+            this.acceptsSlot(candidateSlot) &&
+            this.patientChose(candidateSlot, message)
+          ) {
             this.context.proposedSlot = candidateSlot;
             this.context.reason = reply.reason;
             if (
@@ -473,6 +672,7 @@ export class Conversation {
               if (reply.patient_name && !this.context.name) {
                 this.context.name = reply.patient_name;
               }
+              this.recordChoice(candidateSlot, message, this.choiceSource(candidateSlot, message));
               await this.commit?.(this.context);
               this.didWrite = true;
               this.stateValue = "done";
@@ -497,7 +697,12 @@ export class Conversation {
         reply.reply.toLowerCase().includes("confirmed your appointment"))
     ) {
       const candidateSlot = reply.slot || this.context.proposedSlot;
-      if (candidateSlot && this.acceptsSlot(candidateSlot)) {
+      // The model's own sentence is not a choice (2026-12-15, final acceptance): this failsafe used
+      // to write whatever slot the model claimed, which is how a time nobody picked became a
+      // booking. It now only makes a booking the patient really chose true; anything else is left to
+      // the engine's own reconciliation, which asks instead of writing.
+      const chosenHere = this.context.chosenSlot?.start_at === candidateSlot?.start_at;
+      if (candidateSlot && chosenHere && this.acceptsSlot(candidateSlot)) {
         this.context.proposedSlot = candidateSlot;
         if (reply.patient_name && !this.context.name) {
           this.context.name = reply.patient_name;

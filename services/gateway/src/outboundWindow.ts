@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { logOutbound } from "./logRecipient.js";
 import { closeSync, mkdirSync, openSync } from "node:fs";
 import path from "node:path";
 
@@ -7,7 +8,8 @@ const BROWSER_PROOF_MAX_AGE_DAYS = 30;
 export const SEND_PATHS = ["bot_reply", "bot_fallback", "reminder", "staff", "booking_alert", "takeover_alert", "internal_api"] as const;
 export type SendPath = (typeof SEND_PATHS)[number];
 export type OutboundRoute = { clinic: number; scope: string; transport: "browser" | "cloud" };
-type Request = { clinic: number; route: OutboundRoute | null; recipient: string; path: SendPath; text: string; template?: boolean; testBlocked?: boolean };
+export type TemplateSpec = { name: string; language: string; values: string[] };
+type Request = { clinic: number; route: OutboundRoute | null; recipient: string; path: SendPath; text: string; template?: boolean | TemplateSpec; testBlocked?: boolean };
 
 /** Full phone or exact LID only. Imports, contact maps and aliases do not create permission. */
 export function recipientKey(value: string): string | null {
@@ -26,7 +28,7 @@ export function insideOutboundWindow(timestampMs: number, now = Date.now()): boo
 }
 
 /** Gateway-local proof and audit. No HTTP handler exposes a proof writer. */
-export function createOutboundGate(file = ":memory:", now = Date.now, transportSend?: (route: OutboundRoute, verifiedTarget: string, text: string) => Promise<void>, blockRecipient = (_value: string) => false) {
+export function createOutboundGate(file = ":memory:", now = Date.now, transportSend?: (route: OutboundRoute, verifiedTarget: string, text: string, template?: TemplateSpec) => Promise<void>, blockRecipient = (_value: string) => false) {
   if (file !== ":memory:") {
     mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     closeSync(openSync(file, "a", 0o600));
@@ -58,9 +60,22 @@ export function createOutboundGate(file = ":memory:", now = Date.now, transportS
       const key = recipientKey(req.recipient);
       const current = now();
       const proof = req.route && key ? read.get(req.route.scope, req.route.clinic, key) : undefined;
-      const reason = req.testBlocked ? "outbound_test_mode" : !req.route || req.route.clinic !== req.clinic ? "outbound_clinic_mismatch"
+      const spec = req.template && typeof req.template === "object" ? req.template : null;
+      const templatesEnabled = process.env.WHATSAPP_TEMPLATES === "1";
+      // Two cases, never one dead end (2026-12-16). Inside the 24-hour window a free-text message goes
+      // as it always did. Outside it, only a template may leave, and a template needs a name, a
+      // language and an approved body: a request without them is refused as "no_template_configured"
+      // rather than reported as an empty window. Templates are behind WHATSAPP_TEMPLATES=1 until the
+      // wording is approved, and they exist only on the Cloud transport.
+      const templateReason = !templatesEnabled ? "outbound_templates_disabled"
+        : !spec || !spec.name || !spec.language ? "no_template_configured"
+        : req.route && req.route.transport !== "cloud" ? "template_requires_cloud"
+        : null;
+      const reason = !String(req.text ?? "").trim() && !spec ? "outbound_empty_body"
+        : req.testBlocked ? "outbound_test_mode" : !req.route || req.route.clinic !== req.clinic ? "outbound_clinic_mismatch"
         : blockRecipient(req.recipient) ? "fixture_recipient"
-        : !proof ? "no_prior_inbound" : req.template ? "outbound_templates_disabled"
+        : req.template ? templateReason
+        : !proof ? "no_prior_inbound"
         : req.route.transport === "cloud" && !insideOutboundWindow(Number(proof.at_ms), current) ? "cloud_window_closed"
         : req.route.transport === "browser" && !withinAge(Number(proof.at_ms), current, BROWSER_PROOF_MAX_AGE_DAYS * DAY_MS) ? "browser_proof_expired"
         : null;
@@ -68,10 +83,19 @@ export function createOutboundGate(file = ":memory:", now = Date.now, transportS
         audit.run(req.clinic, key ?? req.recipient.slice(0, 100), req.path, current, reason);
         return { ok: false as const, reason };
       }
-      const target = String(proof!.target);
+      // A template goes to the number the request names (2026-12-16): outside the window there is no
+      // inbound proof to take a target from, and that is the whole reason a template exists. A text
+      // send still uses the proven target, never the raw request.
+      const target = String(proof?.target ?? (spec ? recipientKey(req.recipient) ?? req.recipient : ""));
       if (!transportSend) throw new Error("WhatsApp transport not installed");
+      // Every outbound names its recipient (2026-12-14: without this, an unintended send could only
+      // be narrowed to a set of chats, never identified). A browser send is logged by the browser
+      // sender it hands off to; a cloud send never reaches that sender, so it is logged here.
+      if (req.route!.transport === "cloud") {
+        logOutbound(target, spec ? `template:${spec.name}` : req.text, { path: req.path, clinic: req.clinic });
+      }
       try {
-        await transportSend(req.route!, target, req.text);
+        await transportSend(req.route!, target, req.text, spec ?? undefined);
       } catch (err) {
         // A refused or failed send is recorded and returned, never thrown into the caller as a hang
         // (2026-12-13): a clinic with no Cloud API credentials, or credentials that do not own the

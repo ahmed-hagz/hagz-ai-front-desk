@@ -123,6 +123,9 @@ function applyMigrations(instance: Database.Database): void {
   ensureColumn(instance, "clinic", "breaks", "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(instance, "clinic", "min_lead_minutes", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(instance, "clinic", "booking_horizon_days", "INTEGER NOT NULL DEFAULT 0");
+  // The number the clinic owner is alerted on (2026-12-16). Deliberately not defaulted to the
+  // clinic's own number: that line is the bot, so a fallback would have the bot message itself.
+  ensureColumn(instance, "clinic", "alert_phone", "TEXT NOT NULL DEFAULT ''");
   // How each reminder actually went out: free-form inside the 24h window, template outside it.
   ensureColumn(instance, "reminder", "delivery_mode", "TEXT");
   ensureColumn(instance, "reminder", "attempt_count", "INTEGER NOT NULL DEFAULT 0");

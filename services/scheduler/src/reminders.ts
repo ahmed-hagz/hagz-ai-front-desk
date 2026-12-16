@@ -67,7 +67,7 @@ type FailureCode =
   | "auth_failed"
   | "appointment_elapsed"
   | "outbound_policy_refused";
-type GatewayOutcome = {kind: "ok"; mode?: "text" | "template"} | {kind: "retry"} | {kind: "reject"; code: FailureCode};
+type GatewayOutcome = {kind: "ok"; mode?: "text" | "template"} | {kind: "retry"} | {kind: "reject"; code: FailureCode; reason?: string};
 
 /** The appointment's start instant in UTC ms, or null when the zone cannot be resolved. */
 function appointmentDeadline(startAt: string, timeZone: string): number | null {
@@ -269,7 +269,12 @@ async function postToGateway(
       const body = await res.json().catch(() => null) as { error?: string } | null;
       if (body?.error === "recipient_not_registered") return {kind: "reject", code: "recipient_not_registered"};
     }
-    if (res.status === 403) return {kind: "reject", code: "outbound_policy_refused"};
+    if (res.status === 403) {
+      // The reason decides whether this is a dead end or a message that needs a template
+      // (2026-12-16). It is the gateway's own refusal string, never the patient's text.
+      const body = await res.json().catch(() => null) as { error?: string } | null;
+      return {kind: "reject", code: "outbound_policy_refused", reason: String(body?.error ?? "")};
+    }
     if (res.status === 400) return {kind: "reject", code: "request_rejected"};
     if (res.status === 401) {
       // A wrong shared secret cannot be fixed by retrying, and the number and text must not
@@ -287,6 +292,41 @@ async function postToGateway(
     clearTimeout(timer);
   }
 }
+
+/**
+ * The approved reminder template, when the deployment has one (2026-12-16).
+ *
+ * Nothing here writes copy: the wording lives in Meta's approved template, and this only says which
+ * template to use. Until a name is configured, a reminder that falls outside the window is refused
+ * exactly as before.
+ */
+export function reminderTemplateConfig(): { name: string; language: string } | null {
+  const name = String(process.env.REMINDER_TEMPLATE_NAME ?? "").trim();
+  if (!name) return null;
+  const language = String(process.env.REMINDER_TEMPLATE_LANG ?? "ar").trim() || "ar";
+  return { name, language };
+}
+
+/**
+ * The values for the template's variables, in the order the approved body expects them:
+ * patient name, clinic name, weekday and date, time. Provisional until the wording is approved —
+ * when it is, this order is checked against it and changed here, in one place.
+ */
+export function renderReminderTemplateValues(r: DueReminder): string[] {
+  const [datePart, timePart] = r.start_at.split("T");
+  const [, month, day] = datePart.split("-");
+  const year = datePart.slice(0, 4);
+  const weekday = WEEKDAY_AR[new Date(`${datePart}T00:00:00Z`).getUTCDay()];
+  return [
+    String(r.patient_name ?? "").trim(),
+    String(r.clinic_name ?? "").trim(),
+    `${weekday} ${arDigits(day)} ${MONTH_AR[Number(month) - 1]} ${arDigits(year)}`,
+    formatTime12hArabic(timePart),
+  ];
+}
+
+/** A refusal that means "outside the 24-hour window", where only a template may leave. */
+const WINDOW_REFUSAL = /no_prior_inbound|cloud_window_closed|no_template_configured|outbound_templates_disabled/;
 
 /**
  * Dispatch every due reminder to the gateway. Returns {sent, failed, skipped}. Safe to
@@ -311,7 +351,19 @@ export async function dispatchDueReminders(opts: DispatchOptions = {}): Promise<
       appointmentId: reminder.appointment_id, scheduledFor: reminder.scheduled_for,
     });
     if (!claimAttempt(reminder.reminder_id, now)) { skipped++; continue; }
-    const outcome = await postToGateway(fetchImpl, gatewayUrl, payload);
+    let outcome = await postToGateway(fetchImpl, gatewayUrl, payload);
+    // Outside the 24-hour window a free-text reminder is refused, and a refusal is not the end of
+    // the road any more (2026-12-16): when an approved template is configured, the same reminder is
+    // sent as that template before anything is called failed. With no template configured the old
+    // behaviour stands, and the row records why.
+    const template = reminderTemplateConfig();
+    if (outcome.kind === "reject" && template && WINDOW_REFUSAL.test(outcome.reason ?? "")) {
+      outcome = await postToGateway(fetchImpl, gatewayUrl, {
+        ...payload,
+        text: "",
+        template: { name: template.name, language: template.language, values: renderReminderTemplateValues(reminder) },
+      });
+    }
     if (outcome.kind !== "ok") {
       failed++;
       // Only an explicit rejection ends the reminder here. Transient failures stay pending:
