@@ -1179,22 +1179,27 @@ function composeMultiQuestion(
       : "المعلومة دي مش مسجلة عندي. بعتّ سؤالك لفريق العيادة عشان يردوا عليك هنا.";
   const answers: string[] = [];
   const unrecorded: string[] = [];
+  // The same fact is one line, however many ways this pass finds it (2026-12-17, live: «السبت فاتحين؟»
+  // went out twice, word for word). Opening hours are both a clinic fact and a facility subject, so
+  // the hours sentence was pushed once by clinicHoursQuestion and again by recordedFacilityAnswer and
+  // the composed reply printed it twice. A line already spoken is not spoken again.
+  const say = (line: string | null | undefined) => {
+    const text = String(line ?? "").trim();
+    if (text && !answers.includes(text)) answers.push(text);
+  };
   for (const clause of scopes) {
-    const price = priceFactReply(clinic, clause, lang);
-    if (price) answers.push(price);
-    const address = addressFactReply(clinic, clause, lang);
-    if (address) answers.push(address);
-    const hours = clinicHoursQuestion(clinic, clause, lang);
-    if (hours) answers.push(hours);
+    say(priceFactReply(clinic, clause, lang));
+    say(addressFactReply(clinic, clause, lang));
+    say(clinicHoursQuestion(clinic, clause, lang));
     for (const subject of facilitySubjectsIn(clause)) {
       const recorded = recordedFacilityAnswer(subject, clause, clinic);
-      if (recorded) answers.push(recorded);
-      else { unrecorded.push(subject.id); answers.push(handoff); }
+      if (recorded) say(recorded);
+      else { unrecorded.push(subject.id); say(handoff); }
     }
     if (COVERAGE_QUESTION.test(normalizeArabicLetters(clause))) {
       const recorded = matchLocalKnowledge(clause, clinic.id)?.trim();
-      if (recorded && !isBareInformationDeadEnd(recorded)) answers.push(recorded);
-      else { unrecorded.push("insurance"); answers.push(handoff); }
+      if (recorded && !isBareInformationDeadEnd(recorded)) say(recorded);
+      else { unrecorded.push("insurance"); say(handoff); }
     }
   }
   if (answers.length < 2) return null;
@@ -1269,6 +1274,45 @@ function addressFactReply(clinic: Clinic, text: string, lang: SupportedLanguage)
   return null;
 }
 
+/**
+ * The name of the doctor, when the patient asks for it right after we named one (2026-12-17, live).
+ * «مين الدكتور اللي موجود؟» then «اقصد اسمه ايه» is one question asked twice, and the second half
+ * carries no doctor word at all, so it reached the model and came back as a time question.
+ */
+function doctorNameFollowUp(
+  clinic: Clinic,
+  text: string,
+  lastAssistant: string,
+  lang: SupportedLanguage,
+): string | null {
+  const t = normalizeArabicLetters(text);
+  const asksTheName =
+    /(?:اسمه|اسمها|اسمو|اسمع|إسمه)\s*(?:ايه|إيه|ايوه|كده)?\s*[؟?]?$/i.test(t) ||
+    /(?:اقصد|يعني|قصدى|قصدك)\s*(?:اسمه|اسمها)/i.test(t) ||
+    /\b(?:what(?:'s| is) (?:his|her|the doctor(?:'s)?) name|his name|the doctor(?:'s)? name)\b/i.test(t);
+  if (!asksTheName) return null;
+  // A pronoun with no referent is an ambiguity, not a question to answer with a guess (2026-12-17,
+  // verifier): after an address answer, «اقصد اسمه ايه» fell through to the model and the patient was
+  // offered a booking. The bot asks what «اسمه» means instead of inventing one, and never turns the
+  // question into a booking offer.
+  if (!/(?:الدكاترة عندنا|الدكاتره عندنا|Our doctors:|الدكتور المتاح|الدكتور هو|The doctor is|the doctor available)/i.test(String(lastAssistant ?? ""))) {
+    return lang === "en"
+      ? "Sorry, I'm not sure who «his name» refers to. Do you mean the doctor's name?"
+      : "معلش، مش واضح لي تقصد مين بـ«اسمه». تقصد اسم الدكتور؟";
+  }
+  const doctors = (clinic.doctors ?? []).filter((d) => d?.name?.trim());
+  if (!doctors.length) return null;
+  const named = (d: { name: string; specialty?: string | null }) =>
+    lang === "en"
+      ? d.specialty ? `${toEnglishDoctor(d.name, d.specialty ?? undefined)} (${d.specialty})` : toEnglishDoctor(d.name, d.specialty ?? undefined)
+      : d.specialty ? `${d.name} (${d.specialty})` : d.name;
+  if (doctors.length === 1) {
+    return lang === "en" ? `The doctor is ${named(doctors[0])}.` : `الدكتور هو ${named(doctors[0])}.`;
+  }
+  const names = doctors.map(named).join(lang === "en" ? ", " : "، ");
+  return lang === "en" ? `Our doctors: ${names}.` : `الدكاترة عندنا: ${names}.`;
+}
+
 function clinicFactReply(clinic: Clinic, text: string, lang: SupportedLanguage): string | null {
   const t = normalizePriceText(text);
   const price = priceFactReply(clinic, text, lang);
@@ -1281,7 +1325,15 @@ function clinicFactReply(clinic: Clinic, text: string, lang: SupportedLanguage):
   // doctors there?" asked who the doctors are and were answered with a booking offer, because the
   // branch wanted the sentence to end at the noun. A message that names the doctors, and is not
   // asking to book one, gets the list.
-  if (/(?:الدكاتره|الدكاترة|الاطباء|الأطباء|اطباء|أطباء|\bdoctors?\b|\bphysicians?\b)/i.test(t) &&
+  // A patient asking about one doctor is asking the same question (2026-12-17, live): «مين الدكتور
+  // اللي موجود؟» named a single doctor, which the plural-only list missed, so the turn fell to the
+  // model and came back as «تحب أنهي وقت؟». The singular is matched only in a question, so a
+  // statement that mentions a doctor («الدكتور قالي») is not turned into a list.
+  const pluralDoctor = /(?:الدكاتره|الدكاترة|الاطباء|الأطباء|اطباء|أطباء|\bdoctors?\b|\bphysicians?\b)/i.test(t);
+  const singularDoctor = /(?:الدكتور|الطبيب|دكتور|طبيب|\bdoctor\b|\bphysician\b)/i.test(t);
+  const questionShaped = /[؟?]/.test(t) || /\b(?:who|which|what)\b/i.test(t) || /(?:مين|ايه|إيه|كام|اسم)/.test(t);
+  const namesDoctor = pluralDoctor || (singularDoctor && questionShaped);
+  if (namesDoctor &&
       !/حجز|موعد|ميعاد|\b(?:book|booking|appointment|slot)\b/i.test(t)) {
     const doctors = clinic.doctors.filter(d => d?.name?.trim());
     if (!doctors.length) return null;
@@ -3787,6 +3839,14 @@ async function handleTextMessageInner(
     return reply;
   }
 
+  // «اقصد اسمه ايه» right after the doctor list asks for the name we just gave (2026-12-17, live):
+  // the follow-up has no doctor word of its own, so it fell to the model and the patient was asked
+  // for a time instead. A pronoun follow-up carries the question it follows.
+  const recentTurns = (conversation?.msgs ?? persistedState?.context?.history ?? []) as Array<{ role: string; content: string }>;
+  const lastAssistantLine = [...recentTurns].reverse().find((turn) => turn.role === "assistant" && String(turn.content ?? "").trim())?.content ?? "";
+  const nameFollowUp = doctorNameFollowUp(activeClinic, userText, lastAssistantLine, detectedLang);
+  if (nameFollowUp) return nameFollowUp;
+
   const factReply = clinicFactReply(activeClinic, userText, detectedLang);
   if (factReply) {
     // A factual answer neither books nor commits a pending change. Explicitly abandoning an
@@ -3798,6 +3858,31 @@ async function handleTextMessageInner(
         if (conversation) { Object.assign(conversation.context, next); persistConversation(msg.phone, targetClinicId, conversation); }
         else if (persistedState) upsertConversationState(msg.phone, { state: persistedState.state, context: next }, targetClinicId);
       }
+    }
+    // The fact answer is part of the conversation (2026-12-17, live): without it in the transcript,
+    // the turn after it («اقصد اسمه ايه») could not see that we had just named the doctors, and the
+    // pronoun had nothing to point at.
+    // A patient's first question persists exactly like a later one (2026-12-17, verifier): on a fresh
+    // thread there is no in-memory conversation yet, so this step was skipped and the fact answer
+    // never reached the stored history. The turn after it («اقصد اسمه ايه») then had nothing to point
+    // at, which is why the pronoun follow-up only worked once the thread already had turns.
+    if (conversation) {
+      conversation.msgs.push({ role: "user", content: userText }, { role: "assistant", content: factReply });
+      persistConversation(msg.phone, activeClinic.id, conversation);
+    } else {
+      const stored = getConversationStateAnyForm(msg.phone, activeClinic.id);
+      const priorHistory = (stored?.context?.history ?? []) as Array<{ role: string; content: string }>;
+      upsertConversationState(
+        msg.phone,
+        {
+          state: (stored?.state ?? "welcome") as never,
+          context: {
+            ...(stored?.context ?? {}),
+            history: [...priorHistory, { role: "user", content: userText }, { role: "assistant", content: factReply }],
+          },
+        },
+        activeClinic.id,
+      );
     }
     return factReply;
   }
@@ -9912,17 +9997,23 @@ export function createApp({ inboundUploadDeadlineMs }: { inboundUploadDeadlineMs
         // asked the price and heard the bot ask its own question again. A price, an address, the
         // hours or the doctors answer the turn; the list stays on the table for the next one.
         const statesFact =
-          /(?:\d+\s*(?:جنيه|ج\.م\.?|EGP|E£|LE|pounds?|USD|ريال|درهم)|\b(?:EGP|USD)\s*\d+|العنوان|address is|الدكاترة عندنا|Our doctors|ساعات العمل|working hours)/i.test(reply);
+          /(?:\d+\s*(?:جنيه|ج\.م\.?|EGP|E£|LE|pounds?|USD|ريال|درهم)|\b(?:EGP|USD)\s*\d+|العنوان|address is|الدكاترة عندنا|الدكاتره عندنا|Our doctors|الدكتور هو|The doctor is|العيادة فاتحة|العيادة مقفولة|The clinic is open|The clinic is closed|ساعات العمل|working hours)/i.test(reply);
         // The fact has to answer the turn, not merely appear in it (2026-12-16, verifier). A patient
         // who asks how long a visit takes heard a price nobody asked for and lost the menu: the guard
         // could see a fact, not that the fact was asked for. Both halves are now required: the reply
         // states a clinic fact, and the patient's own message asked for that kind of fact.
         const patientText = String(inbound.msgText ?? "");
+        // The patient's own words decide, not the shape a test used (2026-12-17, live): «مين الدكتور
+        // اللي موجود؟» and «اقصد اسمه ايه» asked about the doctor in the singular and as a pronoun, so
+        // neither counted as asking for a fact and a correct doctor list was replaced by the menu
+        // question. Opening hours had the same hole: «السبت فاتحين؟» answered with the hours sentence
+        // and then overwritten by «تحب أنهي وقت؟».
         const askedForThatFact =
           priceQuestionAsked(patientText) ||
           /العنوان|فين العيادة|العياده فين|\baddress\b|where are you/i.test(patientText) ||
-          /ساعات العمل|بتفتحوا|بتقفلوا|لحد امتى|\bworking hours\b|\bopen\b|\bclose\b/i.test(patientText) ||
-          /الدكاترة|الدكاتره|الاطباء|\bdoctors\b/i.test(patientText);
+          /ساعات العمل|بتفتحوا|بتفتح|بيفتح|بتقفلوا|لحد امتى|فاتحين|فاتحة|مفتوح|\bworking hours\b|\bopen\b|\bclose\b/i.test(patientText) ||
+          /الدكاترة|الدكاتره|الاطباء|الأطباء|الدكتور|الطبيب|دكتور|طبيب|\bdoctors?\b|\bphysicians?\b/i.test(patientText) ||
+          /(?:اقصد|يعني|قصدى|قصدك)\s*(?:اسمه|اسمها)|(?:اسمه|اسمها)\s*(?:ايه|إيه)/i.test(patientText);
         // A short acknowledgement, or a general "would you like to book?" — both leave a patient who
         // is mid-booking with nothing to answer about the times they were shown.
         const bareAck =
