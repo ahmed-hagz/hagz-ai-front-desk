@@ -87,11 +87,21 @@ import type { WaMessage } from "./toEngine.js";
  * Headless-Chromium flags that keep whatsapp-web.js stable in a root Linux container
  * (research.md R3): `--no-sandbox` for root, `--disable-dev-shm-usage` so a small
  * /dev/shm in Docker cannot crash the renderer, `--disable-setuid-sandbox` alongside.
+ *
+ * The three throttling flags are there because of what the log showed on 2026-12-17: the
+ * gateway process was alive and answering HTTP at 22:44 while the page had written nothing since
+ * 22:41:42, two and a half minutes after the session came up, and a patient's message was never
+ * seen. A hidden Chrome page gets its timers throttled and can be frozen outright, which stops
+ * WhatsApp's socket from delivering anything. These flags keep the page awake; they change no
+ * decision and no message.
  */
 export const PUPPETEER_ARGS = [
   "--no-sandbox",
   "--disable-setuid-sandbox",
   "--disable-dev-shm-usage",
+  "--disable-background-timer-throttling",
+  "--disable-backgrounding-occluded-windows",
+  "--disable-renderer-backgrounding",
 ] as const;
 
 /** The constructor options passed to `new Client(...)` (buildClientConfig). */

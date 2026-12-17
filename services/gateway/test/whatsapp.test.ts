@@ -39,6 +39,21 @@ describe("whatsapp.ts — client config (research.md R3)", () => {
     assert.ok(PUPPETEER_ARGS.includes("--disable-setuid-sandbox"));
     assert.ok(PUPPETEER_ARGS.includes("--disable-dev-shm-usage"), "no /dev/shm exhaustion in Docker");
   });
+
+  test("the page is never throttled or frozen while it waits for messages", () => {
+    // 2026-12-17 live: the process answered HTTP at 22:44 while the page had logged nothing since
+    // 22:41:42, and a patient's message was never seen. A hidden page whose timers are throttled or
+    // frozen stops delivering WhatsApp events, so these three flags are part of the config, not a
+    // tuning detail.
+    const args = buildClientConfig("/data/wa-session").puppeteer.args;
+    for (const flag of [
+      "--disable-background-timer-throttling",
+      "--disable-backgrounding-occluded-windows",
+      "--disable-renderer-backgrounding",
+    ]) {
+      assert.ok(args.includes(flag), `${flag} keeps the WhatsApp page awake`);
+    }
+  });
 });
 
 describe("chatIdFromPhone", () => {
