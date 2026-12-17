@@ -53,6 +53,17 @@ export function createOutboundGate(file = ":memory:", now = Date.now, transportS
       write.run(route.scope, route.clinic, key, from, at);
       return true;
     },
+    /**
+     * Does this chat already have a conversation on record? A prior accepted inbound is the proof.
+     * Used to tell a patient who sent only spaces mid-conversation (answer it) from an empty body
+     * in a chat that never spoke to us (nothing to answer — the 2026-12-17 shape).
+     */
+    hasConversation(route: OutboundRoute, from: string): boolean {
+      const key = recipientKey(from);
+      if (!key) return false;
+      const row = read.get(route.scope, route.clinic, key);
+      return Boolean(row && withinAge(Number(row.at_ms), now(), BROWSER_PROOF_MAX_AGE_DAYS * DAY_MS));
+    },
     // The only caller of either raw transport sender. Every branch validates stored proof before
     // invoking the capability, and an audit write error fails closed without sending anything.
     async deliver(req: Request) {

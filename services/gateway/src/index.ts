@@ -101,7 +101,7 @@ import { config } from "dotenv";
 import type { InternalEvent, MessageCreated } from "@ai-front-desk/contracts";
 import { normalizeMessage, normalizeMessageAsync, forwardToEngine, type WaMessage } from "./toEngine.js";
 import { createGatewayClient, chatIdFromPhone, clearStaleLocks, type WhatsAppBus } from "./whatsapp.js";
-import { InboundFilter, PairingDetector } from "./receiveFilter.js";
+import { InboundFilter, PairingDetector, isPatientTyping } from "./receiveFilter.js";
 import { createOutboundGate, insideOutboundWindow, SEND_PATHS, type SendPath } from "./outboundWindow.js";
 import { logOutbound, maskRecipient } from "./logRecipient.js";
 import { assertLiveTransportRuntime, automatedTestProcess, isFixtureRecipient } from "./liveTransportPolicy.js";
@@ -466,7 +466,26 @@ export async function handleInbound(
   guard: InboundFilter,
   sendMessage: (chatId: string, text: string) => Promise<void>,
   onAccepted?: (rawMsg: WaMessage) => void,
+  /** True when this chat already has a conversation on record (a prior accepted inbound). */
+  hasConversation?: (chatId: string) => boolean,
 ): Promise<{ replySent: boolean; reason?: string }> {
+  // A person typing is not the same as WhatsApp speaking (2026-12-17 live: the linked session
+  // answered a `notification_template` system event — empty body, nobody behind it — with the
+  // empty-message notice, seconds after pairing). Decide on the kind first, so no rule below has
+  // to guess whether a body with no words came from a patient.
+  const kind = isPatientTyping(rawMsg);
+  if (!kind.allowed) {
+    // An empty body in a chat that already exists is a patient who sent spaces: the engine names
+    // what arrived. An empty body with no conversation behind it is nothing to answer — that is
+    // the shape that reached a stranger, so it stays dropped at the gateway (2026-12-17).
+    const knownChat = kind.reason === "empty body" && hasConversation?.(rawMsg.from) === true;
+    if (!knownChat) {
+      console.warn(
+        `[gateway] drop inbound (${kind.reason}) type=${rawMsg.type ?? "unknown"} — no reply sent`,
+      );
+      return { replySent: false, reason: kind.reason };
+    }
+  }
   const decision = guard.shouldReply(rawMsg);
   if (!decision.allowed) {
     console.warn(`[gateway] skip inbound (${decision.reason}) — no reply sent`);
@@ -635,8 +654,22 @@ export function createInboundPipeline(deps: {
     }
     const receivedAt = Number(rawMsg.timestamp) * 1000;
     const account = deps.account();
-    if (!account || !insideOutboundWindow(receivedAt)) return;
+    if (!account) {
+      console.warn("[gateway] drop inbound (no linked account) — no reply sent");
+      return;
+    }
+    if (!insideOutboundWindow(receivedAt)) {
+      // History sync and anything older than the reply window is dropped — but never silently:
+      // on 2026-12-17 the dropped history and the one bad send could not be told apart without it.
+      console.warn(
+        `[gateway] drop inbound (outside the reply window, ts=${rawMsg.timestamp ?? "missing"}) type=${rawMsg.type ?? "unknown"} — no reply sent`,
+      );
+      return;
+    }
     const route = { clinic: deps.clinicId(), scope: `browser:${account}`, transport: "browser" as const };
+    // A hidden-number chat is still a person: with the kind gate in place, a real text from a
+    // @lid chat is answered whether or not WhatsApp resolved a dialable phone for it (2026-12-17:
+    // the incident came from answering a system event, not from hidden numbers).
     if (process.env.WA_TEST_ALLOW_ONLY === undefined && rawMsg.from.endsWith("@lid")) {
       // Store the verified chat identity on bookings made from hidden-number chats, rather
       // than a guessed dialable alias the outbound gate correctly cannot authorize.
@@ -645,7 +678,8 @@ export function createInboundPipeline(deps: {
     const outcome = await handleInbound(rawMsg, deps.guard, async (target, text) => {
       await deps.outbound.deliver({ clinic: route.clinic, route: deps.account() === account ? route : null,
         recipient: target, path: "bot_reply", text });
-    }, (accepted) => { deps.outbound.remember(route, accepted.from, receivedAt); }).catch((err) => {
+    }, (accepted) => { deps.outbound.remember(route, accepted.from, receivedAt); },
+    (chatId) => deps.outbound.hasConversation(route, chatId)).catch((err) => {
       console.error("[gateway] failed to send reply:", err);
       return { replySent: false as const, reason: "reply_failed" };
     });

@@ -9843,6 +9843,19 @@ export function createApp({ inboundUploadDeadlineMs }: { inboundUploadDeadlineMs
         .trim();
       if (bodyText.length === 0) {
         // A text message with no text in it: only zero-width characters and spaces (2026-12-11).
+        // An empty body is never a reason to speak first (2026-12-17 live: a system event with no
+        // words drew this notice to a stranger's chat seconds after pairing). Answer it only in a
+        // chat that already has a conversation on record — there, silence would be the surprise.
+        const emptyClinicId = eventClinicId(msg);
+        const knownChat = getConversationStateAnyForm(msg.phone, emptyClinicId);
+        if (!knownChat) {
+          logger.info(
+            { phone: maskPhone(msg.phone), clinic: emptyClinicId },
+            "empty body from a chat with no prior turn — staying silent",
+          );
+          res.json({ reply: "" });
+          return;
+        }
         res.json({ reply: EMPTY_TEXT_NOTICE });
         return;
       }

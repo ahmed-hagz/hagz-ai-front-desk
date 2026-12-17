@@ -36,6 +36,7 @@ import {
   unknownDoctorMention,
 } from "../src/server.js";
 import type { Express } from "express";
+import { upsertConversationState } from "../src/db/conversationState.js";
 
 // Two days ahead, never today (2026-12-15): with a fixed "today" this file passed all night and
 // failed at four in the afternoon, because the 10:00 slot it offers had already gone.
@@ -246,6 +247,9 @@ test("a one-doctor clinic says who it has instead of booking silently", async ()
 });
 
 test("a message of zero-width characters only is answered as empty, not sent to the model", async () => {
+  // The notice is for a chat that already exists; in a fresh chat an empty body must stay silent
+  // (2026-12-17: speaking first is how a system event reached a stranger).
+  upsertConversationState("+201000000714", { state: "welcome", context: {} }, clinic.id);
   const reply = await say("+201000000714", "\u200b\u200c\u200d\u2060\ufeff");
   assert.match(reply, /رسالة فاضية|arrived empty/, "the patient is told the message was empty");
   assert.doesNotMatch(reply, /تمام،/, "no booking turn ran");
