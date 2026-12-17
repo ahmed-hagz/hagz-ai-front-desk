@@ -1313,6 +1313,69 @@ function doctorNameFollowUp(
   return lang === "en" ? `Our doctors: ${names}.` : `الدكاترة عندنا: ${names}.`;
 }
 
+/**
+ * Does the patient want to know about the clinic before booking? (2026-12-17 live)
+ *
+ * «عاوز اعرف التفاصيل عشان احجز» was answered with a slot list for the nearest Saturday: the
+ * booking verb at the end was read as the whole message, and the request for details was dropped.
+ * A patient asking what the clinic offers is asking a question, not choosing a time.
+ */
+function asksForClinicDetails(text: string): boolean {
+  const t = String(text ?? "");
+  // «امسح بياناتي» carries the same noun as a details request and belongs to the deletion flow,
+  // which has its own reply and its own row for the clinic (2026-12-17: the first version of this
+  // rule swallowed six deletion cases and answered them with the clinic's address).
+  if (isDataDeletionRequest(t)) return false;
+  const wantsToKnow =
+    /(?:عايز|عاوز|عايزة|عاوزة|محتاج|محتاجة|حابب|حابة|أريد|اريد|ممكن|ينفع)\s*(?:أعرف|اعرف|أشوف|اشوف|أشوفه|اعرفه)/.test(t) ||
+    /(?:التفاصيل|تفاصيل|معلومات|معلومة|معلومه|بيانات|\bdetails\b|\binformation\b)/i.test(t);
+  return wantsToKnow;
+}
+
+/**
+ * The clinic's own description, for a patient who asked for details rather than a time
+ * (2026-12-17 live). Only recorded facts: services with their price when one is on file, the
+ * doctor, the address, the hours. Nothing is invented, and a clinic with nothing recorded keeps
+ * the path it had.
+ */
+function clinicDetailsReply(clinic: Clinic, text: string, lang: SupportedLanguage): string | null {
+  if (!asksForClinicDetails(text)) return null;
+  // A message that names a time or a day is a booking request with an aside, not a details request.
+  if (namesClockTime(text) || namedWeekday(text) !== null) return null;
+  const norm = (v: string) => normalizeArabicLetters(v);
+  const priceOf = (name: string) => {
+    const item = (clinic.price_list ?? []).find(
+      (p) => p?.service && name && norm(p.service).includes(norm(name)),
+    );
+    return item && Number.isFinite(item.price) && item.price > 0 ? `${item.price} جنيه` : null;
+  };
+  const lines: string[] = [];
+  const services = (clinic.services ?? []).filter((s) => s?.name?.trim());
+  if (services.length) {
+    const listed = services.slice(0, 6).map((s) => {
+      const price = priceOf(s.name);
+      return price ? `${s.name} (${price})` : s.name;
+    });
+    lines.push(lang === "en" ? `Services: ${listed.join(", ")}.` : `الخدمات: ${listed.join("، ")}.`);
+  }
+  const doctors = (clinic.doctors ?? []).filter((d) => d?.name?.trim());
+  if (doctors.length) {
+    const names = doctors.map((d) =>
+      lang === "en" ? toEnglishDoctor(d.name, d.specialty) : d.specialty ? `${d.name} (${d.specialty})` : d.name,
+    );
+    lines.push(lang === "en" ? `Doctor: ${names.join(", ")}.` : `الدكتور: ${names.join("، ")}.`);
+  }
+  if (clinic.address?.trim()) {
+    lines.push(lang === "en" ? `Address: ${clinic.address}.` : `العنوان: ${clinic.address}.`);
+  }
+  const hours = clinicHoursQuestion(clinic, lang === "en" ? "working hours" : "ساعات العمل", lang);
+  if (hours) lines.push(hours);
+  if (!lines.length) return null;
+  // Only now, after the clinic has answered about itself, does the booking question make sense.
+  const offer = lang === "en" ? "Which day would you like to book?" : "تحب أحجزلك في أنهي يوم؟";
+  return `${lines.join("\n")}\n${offer}`;
+}
+
 function clinicFactReply(clinic: Clinic, text: string, lang: SupportedLanguage): string | null {
   const t = normalizePriceText(text);
   const price = priceFactReply(clinic, text, lang);
@@ -1321,6 +1384,9 @@ function clinicFactReply(clinic: Clinic, text: string, lang: SupportedLanguage):
   if (address) return address;
   const hours = clinicHoursQuestion(clinic, text, lang);
   if (hours) return hours;
+  // A request for details, answered from the record before anything about times (2026-12-17 live).
+  const details = clinicDetailsReply(clinic, text, lang);
+  if (details) return details;
   // Presence, not a sentence shape (2026-12-16, verifier): «مين الأطباء اللي عندكم؟» and "Who are the
   // doctors there?" asked who the doctors are and were answered with a booking offer, because the
   // branch wanted the sentence to end at the noun. A message that names the doctors, and is not
@@ -1357,6 +1423,9 @@ function looksLikeBookingRequest(text: string): boolean {
 function requestsBookingOpenings(text: string): boolean {
   if (namesClockTime(text) || appointmentTime(text) || isCancelIntent(text) ||
       isRescheduleIntent(text) || priceQuestionAsked(text)) return false;
+  // A request for details is a question about the clinic, not a choice of time (2026-12-17 live):
+  // «عاوز اعرف التفاصيل عشان احجز» ends in a booking verb and was answered with a slot list.
+  if (asksForClinicDetails(text) && namedWeekday(text) === null) return false;
   // A patient thinking out loud is not a booking request (2026-12-13): «انا مش عارف احجز ولا لا» was
   // answered with three times to choose from, which reads as the bot ignoring the hesitation.
   if (/(?:مش عارف|مش عارفه|مش متاكد|مش متأكد|ولا لا|محتار|محتاره|can'?t decide|not sure)/i.test(text)) return false;
