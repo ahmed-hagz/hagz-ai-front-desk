@@ -1,0 +1,113 @@
+# ─────────────────────────────────────────────────────────────
+# AI Front Desk — Docker Compose (T046, research.md R7/R3/R4/R5)
+#
+# 3 service containers + 2 named volumes. Compose restart policy ONLY — no PM2 inside
+# containers (research.md R7). Every published port binds the HOST loopback
+# (127.0.0.1), so nothing is reachable from the internet — /health and /qr are
+# reachable only from the VPS host (R2, constitution I).
+#
+# Prereq: `cp .env.example .env` (quickstart) — fill LLM_PROVIDER / LLM_API_KEY and the secrets. The `environment`
+# blocks below override .env for the container-wiring values that must be exact.
+# ─────────────────────────────────────────────────────────────
+
+services:
+  engine:
+    build:
+      context: .
+      dockerfile: services/engine/Dockerfile
+    env_file: .env
+    environment:
+      ENGINE_PORT: "3000"
+      # Clinic-local time for logs; appointment times are stored as wall clocks and every
+      # conversion names its zone explicitly, so this never changes what a booking means.
+      TZ: ${CLINIC_TZ:-Africa/Cairo}
+      # 0.0.0.0 inside the container only: the published port is 127.0.0.1:3020 on the host.
+      ENGINE_HOST: 0.0.0.0
+      # SQLite lives on the shared volume (research.md R4/R5). /app/db keeps schema.sql;
+      # the db FILE goes to /app/db-data so the volume can't shadow the committed DDL.
+      DB_PATH: /app/db-data/hagz.db
+      GATEWAY_URL: "http://gateway:3010"
+      # Model and provider come from .env (LLM_PROVIDER, LLM_MODEL); do not hardcode them here.
+      LLM_TIMEOUT_MS: "45000"
+    ports:
+      - "127.0.0.1:3020:3000"   # smoke /health only — never public
+    volumes:
+      - ai-db:/app/db-data      # shared SQLite; scheduler joins on T032
+      # No source bind mounts (security review L6): what runs is what the image was built from.
+      # For local development run the services with `npm run dev`, not with this file.
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  gateway:
+    build:
+      context: .
+      dockerfile: services/gateway/Dockerfile
+    env_file: .env
+    environment:
+      GATEWAY_PORT: "3010"
+      TZ: ${CLINIC_TZ:-Africa/Cairo}
+      # Which clinic this WhatsApp session serves (2026-12-11). Required, with no default on
+      # purpose: a gateway that guesses serves the first clinic's patients under another clinic's
+      # name. Compose refuses to start until it is set in .env.
+      GATEWAY_CLINIC_ID: ${GATEWAY_CLINIC_ID:?set GATEWAY_CLINIC_ID in .env to the clinic id this WhatsApp number serves}
+      # 0.0.0.0 so the host-loopback publish can reach it; /qr still never leaves the host (R2).
+      GATEWAY_BIND: 0.0.0.0
+      # In-compose DNS name (network alias) for the engine's /internal/event route.
+      ENGINE_URL: http://engine:3000
+      # Absolute path on the persistent WA session volume (R2).
+      WA_SESSION_DIR: /app/data/wa-session
+      # whatsapp-web.js's nested puppeteer-core@24.38.0 looks for ITS OWN pinned Chrome
+      # (146.0.7680.31), not the 131.0.6778.204 the image installs — without this it fails
+      # "Could not find Chrome (ver.146.0.7680.31)". Point it at the bundled binary the
+      # Dockerfile unzips to (must match the Dockerfile RUN). R3.
+      PUPPETEER_EXECUTABLE_PATH: /root/.cache/puppeteer/chrome/chrome-linux64/chrome
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:3010:3010"   # host-loopback only — /qr is never internet-facing (R2)
+    volumes:
+      - wa-session:/app/data    # persistent LocalAuth session (R2), backed up daily
+    depends_on:
+      - engine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3010/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s   # Chrome + LocalAuth load take longer than the engine
+
+  scheduler:
+    build:
+      context: .
+      dockerfile: services/scheduler/Dockerfile
+    env_file: .env
+    environment:
+      SCHEDULER_PORT: "3030"
+      TZ: ${CLINIC_TZ:-Africa/Cairo}
+      SCHEDULER_HOST: 0.0.0.0   # in-container only; published as 127.0.0.1:3030
+      DB_PATH: /app/db-data/hagz.db   # same shared volume as the engine (R5, T032)
+      # Scheduler → gateway URL for the reminder dispatch POST /internal/send (US2, T033).
+      GATEWAY_URL: http://gateway:3010
+    ports:
+      - "127.0.0.1:3030:3030"
+    volumes:
+      - ai-db:/app/db-data
+    depends_on:
+      - engine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3030/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  ai-db:        # shared SQLite file (WAL) across engine + scheduler (R5)
+  wa-session:   # persistent WhatsApp LocalAuth session (R2)

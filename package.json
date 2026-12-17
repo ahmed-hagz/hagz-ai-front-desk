@@ -1,0 +1,29 @@
+{
+  "name": "ai-front-desk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Arabic WhatsApp receptionist for small clinics \u2014 gateway + engine + scheduler (plan.md).",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0 <23 || >=24.0.0 <27"
+  },
+  "workspaces": [
+    "services/*"
+  ],
+  "scripts": {
+    "postinstall": "node scripts/ensure-contracts-built.mjs --if-toolchain",
+    "dev": "npm run dev --workspaces --if-present",
+    "build": "node scripts/ensure-contracts-built.mjs && npm run build --workspaces --if-present",
+    "test": "node scripts/ensure-contracts-built.mjs && npm run test --workspaces --if-present && npm run test:isolation && npm run test:cross-tenant && npm run test:xss",
+    "test:cross-tenant": "sh scripts/test-offline.sh node --import tsx/esm --test --test-force-exit \"tests/cross-tenant/*.test.ts\"",
+    "test:guard": "npm run test --workspace @ai-front-desk/contracts",
+    "typecheck": "node scripts/ensure-contracts-built.mjs && npm run typecheck --workspaces --if-present",
+    "test:isolation": "sh scripts/test-offline.sh node --import tsx/esm --test --test-force-exit \"tests/isolation/*.test.ts\"",
+    "test:xss": "sh scripts/test-offline.sh node --import tsx/esm --test --test-force-exit \"tests/xss/*.test.ts\""
+  },
+  "devDependencies": {
+    "better-sqlite3": "^13.2.0",
+    "jsdom": "^31.0.1",
+    "playwright-core": "^1.65.2"
+  }
+}
