@@ -137,30 +137,107 @@ function collectAllowed(result: unknown, into: { times: Set<string>; prices: Set
 }
 
 const BOOKING_CLAIM =
-  /(?:تم\s+(?:حجز|تأكيد)\s*(?:الموعد|الحجز|حجزك|موعدك)?|حجزتلك|حجزت\s+لك|your\s+(?:booking|appointment)\s+(?:is|has been)\s+(?:confirmed|booked)|I(?:'ve| have)?\s+booked)/i;
+  /(?:تم\s+(?:حجز|تأكيد|تثبيت)\s*(?:الموعد|الحجز|حجزك|موعدك)?|حجزتلك|حجزت\s+لك|اتحجز|your\s+(?:booking|appointment)\s+(?:is|has been)\s+(?:confirmed|booked)|I(?:'ve| have)?\s+booked)/i;
 const CANCEL_CLAIM = /(?:تم\s+إلغاء|اتلغى|لغيت\s+الحجز|your\s+appointment\s+(?:is|has been)\s+cancelled|I(?:'ve| have)?\s+cancelled)/i;
-const TIME_MENTION = /\b([01]?\d|2[0-3])[:.]([0-5]\d)\b/g;
 const PRICE_MENTION = /(\d[\d,]*)\s*(?:جنيه|ج\.م|EGP|E£|LE|pounds?|USD)/gi;
+const HOURS_WORDS = /(?:فاتحة|فاتحين|مقفولة|مقفول|بنفتح|بنقفل|بيفتح|مواعيد العمل|ساعات العمل|opening hours|working hours|\bopen\b|\bclosed\b)/i;
+// «د.» and «دكتور» as a title, never a bare «د» inside a word: the first version matched the last
+// letter of «الموعد» and read «د. بنجاح» as a doctor's name (2026-12-18, caught by its own test).
+const DOCTOR_MENTION = /(?<![\u0600-\u06FF])(?:د\.|دكتور|دكتورة|Dr\.?)\s*([\u0600-\u06FFA-Za-z][\u0600-\u06FFA-Za-z]{1,20})/g;
 
-function sentences(text: string): string[] {
+/** Arabic-Indic and Persian digits become ASCII, so ٦:٣٠ and 6:30 are the same fact. */
+export function toAsciiDigits(text: string): string {
   return String(text ?? "")
-    .split(/(?<=[.!?؟])\s+|\n+/)
-    .map((part) => part.trim())
-    .filter(Boolean);
+    .replace(/[\u0660-\u0669]/g, (digit) => String(digit.charCodeAt(0) - 0x0660))
+    .replace(/[\u06f0-\u06f9]/g, (digit) => String(digit.charCodeAt(0) - 0x06f0));
+}
+
+interface TimeMention {
+  minutes: number;
+  raw: string;
 }
 
 /**
- * Nothing goes out that this turn's tool results do not carry. A time, a price, or a claim that a
- * booking exists is dropped sentence by sentence; if the whole reply was unsupported, the patient
- * hears an honest line instead of a confident invention.
+ * Every time a reply states, as minutes since midnight.
+ *
+ * Handles 24-hour, 12-hour with an Arabic or English marker, Arabic-Indic digits, and «ونص» for the
+ * half hour. A bare number with no marker and no colon is not read as a time — guessing there would
+ * flag innocent sentences.
+ */
+export function timesInText(text: string): TimeMention[] {
+  const ascii = toAsciiDigits(text);
+  const found: TimeMention[] = [];
+  const base = /(\d{1,2})(?:[:.](\d{2}))?/g;
+  for (const match of ascii.matchAll(base)) {
+    const hour = Number(match[1]);
+    const minute = match[2] === undefined ? null : Number(match[2]);
+    const tail = ascii.slice((match.index ?? 0) + match[0].length, (match.index ?? 0) + match[0].length + 16);
+    const half = /^\s*(?:ونص|و\s*نص)/.test(tail);
+    // A bare «م» or «ص» counts only as its own token: the first version read the «م» at the start of
+    // «متاحة» as "pm" and turned 10:00 into 22:00 (2026-12-18, caught by its own test).
+    // The half word can sit between the number and the meridiem («٦ ونص مساءً»), so it is consumed
+    // first and the meridiem is read from what follows it.
+    const afterHalf = half ? tail.replace(/^\s*(?:ونص|و\s*نص)/, "") : tail;
+    const meridiem = /^\s*(مساءً?|مساء|بعد\s*الضهر|بعد\s*الظهر|pm|م(?=[\s.،,؟!]|$)|صباحاً?|صباح|am|ص(?=[\s.،,؟!]|$))/i.exec(afterHalf)?.[1] ?? "";
+    if (minute === null && !half && !meridiem) continue; // «عندنا 3 دكاترة» is not a time
+    if (hour > 23) continue;
+    let total = hour * 60 + (minute ?? 0) + (half ? 30 : 0);
+    // Diacritics off before comparing: «مساءً» carries a tanween that an anchored match misses.
+    const bare = meridiem.toLowerCase().replace(/[\u064b-\u0652\u0670]/g, "").replace(/\s+/g, "");
+    const isPm = /^(?:مساء|pm|بعدالضهر|بعدالظهر|م)$/.test(bare);
+    const isAm = /^(?:صباح|am|ص)$/.test(bare);
+    if (isPm && hour < 12) total += 12 * 60;
+    if (isAm && hour === 12) total -= 12 * 60;
+    if (total < 0 || total >= 24 * 60) continue;
+    found.push({ minutes: total, raw: (match[0] + (half ? " ونص" : "") + (meridiem ? ` ${meridiem}` : "")).trim() });
+  }
+  return found;
+}
+
+function hhmm(minutes: number): string {
+  return `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+}
+
+/**
+ * Nothing goes out that the clinic record or this turn's tool results do not carry.
+ *
+ * The clinic block is a source of truth too (2026-12-18, parent): a price the clinic recorded, a
+ * doctor it has, the hours it opens and closes. Being told a fact and then punished for repeating it
+ * was the worst of both designs.
+ *
+ * The guard is a net, not the defence. When anything in a reply is unsupported the whole reply is
+ * replaced with an honest line: cutting one sentence out of a sentence can leave «ينفع.» behind with
+ * the time gone, which reads worse than admitting we are not sure.
  */
 export function enforceBackedFacts(
   reply: string,
   toolCalls: ToolCallRecord[],
   lang: "ar" | "en",
-): { reply: string; stripped: string[] } {
-  const allowed = { times: new Set<string>(), prices: new Set<string>() };
-  for (const call of toolCalls) collectAllowed(call.result, allowed);
+  clinic?: { services?: Array<{ name: string; price: string }>; doctors?: Array<{ name: string }>; hours?: Record<string, string | string[]> },
+): { reply: string; stripped: string[]; replaced: boolean } {
+  const allowedTimes = new Set<string>();
+  const allowedPrices = new Set<string>();
+  for (const call of toolCalls) {
+    const collected = { times: new Set<string>(), prices: new Set<string>() };
+    collectAllowed(call.result, collected);
+    collected.times.forEach((time) => allowedTimes.add(time));
+    collected.prices.forEach((price) => allowedPrices.add(price));
+  }
+  const hoursBoundaries = new Set<string>();
+  if (clinic) {
+    for (const value of Object.values(clinic.hours ?? {})) {
+      const intervals = Array.isArray(value) ? value : [value];
+      for (const interval of intervals) {
+        for (const part of String(interval).split("-")) {
+          const time = timesInText(part);
+          if (time.length) hoursBoundaries.add(hhmm(time[0].minutes));
+        }
+      }
+    }
+    for (const service of clinic.services ?? []) {
+      if (service.price && service.price !== "not_recorded") allowedPrices.add(service.price);
+    }
+  }
   const booked = toolCalls.some(
     (call) => call.name === "book_appointment" && (call.result as { ok?: boolean; appointment_id?: string })?.ok === true &&
       Boolean((call.result as { appointment_id?: string }).appointment_id),
@@ -169,38 +246,36 @@ export function enforceBackedFacts(
     (call) => call.name === "cancel_appointment" && (call.result as { ok?: boolean })?.ok === true,
   );
   const stripped: string[] = [];
-  const kept: string[] = [];
-  for (const sentence of sentences(reply)) {
-    let drop = false;
-    for (const match of sentence.matchAll(TIME_MENTION)) {
-      const time = `${match[1].padStart(2, "0")}:${match[2]}`;
-      if (!allowed.times.has(time)) {
-        drop = true;
-        stripped.push(`time:${time}`);
-      }
-    }
-    for (const match of sentence.matchAll(PRICE_MENTION)) {
-      const price = match[1].replace(/,/g, "");
-      if (!allowed.prices.has(price)) {
-        drop = true;
-        stripped.push(`price:${price}`);
-      }
-    }
-    if (BOOKING_CLAIM.test(sentence) && !booked) {
-      drop = true;
-      stripped.push("booking_claim");
-    }
-    if (CANCEL_CLAIM.test(sentence) && !cancelled) {
-      drop = true;
-      stripped.push("cancel_claim");
-    }
-    if (!drop) kept.push(sentence);
+  const statesHours = HOURS_WORDS.test(reply);
+  for (const mention of timesInText(reply)) {
+    const key = hhmm(mention.minutes);
+    if (allowedTimes.has(key)) continue;
+    if (statesHours && hoursBoundaries.has(key)) continue;
+    stripped.push(`time:${mention.raw}`);
   }
-  if (kept.length) return { reply: kept.join(" "), stripped };
+  for (const match of toAsciiDigits(reply).matchAll(PRICE_MENTION)) {
+    const price = match[1].replace(/,/g, "");
+    if (!allowedPrices.has(price)) stripped.push(`price:${price}`);
+  }
+  if (BOOKING_CLAIM.test(reply) && !booked) stripped.push("booking_claim");
+  if (CANCEL_CLAIM.test(reply) && !cancelled) stripped.push("cancel_claim");
+  // A doctor named in the reply must be a doctor the clinic has. The block is the only list.
+  const known = (clinic?.doctors ?? []).map((doctor) => doctor.name.replace(/\s+/g, " ").trim());
+  if (known.length) {
+    const knownWords = known.map((name) =>
+      name.replace(/^(?:د\.?|دكتور|دكتورة|Dr\.?)\s*/i, "").replace(/\s+/g, " ").trim().split(" ")[0],
+    );
+    for (const match of toAsciiDigits(reply).matchAll(DOCTOR_MENTION)) {
+      const bare = match[1].replace(/\s+/g, " ").trim();
+      const matchesKnown = knownWords.some((word) => word && (word === bare || word.startsWith(bare) || bare.startsWith(word)));
+      if (!matchesKnown) stripped.push(`doctor:${match[0].trim()}`);
+    }
+  }
+  if (!stripped.length) return { reply, stripped: [], replaced: false };
   const safe = lang === "ar"
     ? "معلش، مش عايز أقول حاجة مش متأكد منها. تحب أراجعلك المواعيد المتاحة؟"
     : "Sorry, I don't want to tell you something I'm not sure of. Shall I check the available times for you?";
-  return { reply: safe, stripped };
+  return { reply: safe, stripped, replaced: true };
 }
 
 export interface ModelTurnOptions {
@@ -270,7 +345,7 @@ export async function runModelFirstTurn(
   const cancelledCall = toolCalls.some(
     (toolCall) => toolCall.name === "cancel_appointment" && (toolCall.result as { ok?: boolean })?.ok === true,
   );
-  const guarded = enforceBackedFacts(content, toolCalls, lang);
+  const guarded = enforceBackedFacts(content, toolCalls, lang, facts.clinic);
   return {
     reply: guarded.reply,
     toolCalls,

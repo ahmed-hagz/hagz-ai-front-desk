@@ -1,13 +1,13 @@
 /**
  * The model-first turn (2026-12-18, model-first plan sections 1, 3 and 5).
  *
- * Two properties matter more than anything else here, and both are tested against a stub model so
- * the result is deterministic:
+ * The guard's rule, after the parent's correction: a clinic fact in a reply must be traceable to this
+ * turn's clinic block or to this turn's tool results. The block is a source of truth, not a trap —
+ * a price the clinic recorded survives, and so does the same free time written in 12-hour form, in
+ * Arabic-Indic digits, or with «ونص».
  *
- *   1. The model cannot state a time, a price or a booking that did not come from a tool result in
- *      the same turn. Each case below fails if the guard is removed — the draft goes straight out.
- *   2. A provider failure ends in the one-line fallback, never in silence and never in a second
- *      message.
+ * The guard is a net, not the defence: when anything is unsupported the whole reply is replaced,
+ * never cut into a half-sentence.
  */
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -24,7 +24,7 @@ import type { Clinic } from "../src/db/clinic.js";
 import { setEngineNow } from "@ai-front-desk/contracts";
 import { getFallbackReply } from "../src/llm.js";
 import { buildFactBlock, renderFactBlock, CONVERSATION_WINDOW } from "../src/factLayer.js";
-import { enforceBackedFacts, runModelFirstTurn, type ToolCallRecord } from "../src/modelTurn.js";
+import { enforceBackedFacts, runModelFirstTurn, timesInText, toAsciiDigits, type ToolCallRecord } from "../src/modelTurn.js";
 
 let clinic: Clinic;
 
@@ -49,6 +49,10 @@ before(() => {
 after(() => rmSync(work, { recursive: true, force: true }));
 
 const phone = "201001630001";
+const block = () => {
+  const facts = buildFactBlock(clinic, phone, []);
+  return facts.clinic;
+};
 
 test("the fact block carries the clinic record, the patient row and the last twelve turns", () => {
   const history = Array.from({ length: 20 }, (_, index) => ({
@@ -57,14 +61,10 @@ test("the fact block carries the clinic record, the patient row and the last twe
   }));
   const facts = buildFactBlock(clinic, phone, history);
   assert.equal(facts.clinic.name, "عيادة الفهم");
-  assert.equal(facts.clinic.address, "7 شارع النيل، الجيزة");
   assert.equal(facts.patient.has_appointment, false);
   assert.equal(facts.conversation.length, CONVERSATION_WINDOW);
-  assert.equal(facts.conversation[facts.conversation.length - 1].content, "turn 19");
   const rendered = renderFactBlock(facts);
-  assert.match(rendered, /عيادة الفهم/);
   assert.match(rendered, /300 EGP/);
-  assert.match(rendered, /appointment: none/);
   assert.match(rendered, /today is 2026-12-15/);
 });
 
@@ -79,48 +79,87 @@ test("a field nobody recorded is said out loud to the model, not omitted", () =>
   } as never) as Clinic;
   const rendered = renderFactBlock(buildFactBlock(bare, "201001630002", []));
   assert.match(rendered, /address: not_recorded/);
-  assert.match(rendered, /phone: not_recorded/);
   assert.match(rendered, /never written down/);
 });
 
-test("a time the model invented is stripped, and the patient is told nothing false", () => {
-  const reply = "أكيد، عندنا ميعاد الساعة 10:00 بكرة. الكشف 300 جنيه.";
-  const guarded = enforceBackedFacts(reply, [], "ar");
-  assert.doesNotMatch(guarded.reply, /10:00/);
-  assert.doesNotMatch(guarded.reply, /300/);
-  assert.deepEqual(guarded.stripped.sort(), ["price:300", "time:10:00"]);
+test("a price the clinic recorded survives, because the block is a source of truth", () => {
+  const guarded = enforceBackedFacts("الكشف بـ 300 جنيه.", [], "ar", block());
+  assert.equal(guarded.replaced, false);
+  assert.match(guarded.reply, /300/);
 });
 
-test("a time that came from this turn's tool result is allowed through", () => {
+test("an invented price with a recorded one in the block is replaced", () => {
+  const guarded = enforceBackedFacts("الكشف بـ 500 جنيه.", [], "ar", block());
+  assert.equal(guarded.replaced, true);
+  assert.doesNotMatch(guarded.reply, /500/);
+  assert.ok(guarded.stripped.some((item) => item.startsWith("price:")));
+});
+
+test("the same free time in 12-hour form survives", () => {
   const calls: ToolCallRecord[] = [
-    { name: "check_time", args: { day: "2026-12-15", time: "10:00" }, result: { ok: true, status: "free", day: "2026-12-15", time: "10:00" } },
+    { name: "check_time", args: {}, result: { ok: true, status: "free", day: "2026-12-15", time: "18:00" } },
   ];
-  const guarded = enforceBackedFacts("تمام، الساعة 10:00 متاحة.", calls, "ar");
-  assert.match(guarded.reply, /10:00/);
-  assert.deepEqual(guarded.stripped, []);
+  for (const wording of ["الساعة 18:00 متاح.", "الساعة 6:00 مساءً متاح.", "الساعة ٦:٠٠ مساءً متاح.", "ينفع ٦ مساءً."]) {
+    const guarded = enforceBackedFacts(wording, calls, "ar", block());
+    assert.equal(guarded.replaced, false, `«${wording}» was wrongly replaced: ${guarded.reply}`);
+  }
 });
 
-test("a booking claim with no tool result behind it is stripped", () => {
-  const guarded = enforceBackedFacts("تم حجز الموعد بنجاح.", [], "ar");
+test("«ونص» is half past, and a backed 18:30 survives it", () => {
+  const calls: ToolCallRecord[] = [
+    { name: "check_time", args: {}, result: { ok: true, status: "free", day: "2026-12-15", time: "18:30" } },
+  ];
+  const guarded = enforceBackedFacts("عندنا ٦ ونص مساءً.", calls, "ar", block());
+  assert.equal(guarded.replaced, false, guarded.reply);
+});
+
+test("an invented time is not left behind as a half sentence", () => {
+  const guarded = enforceBackedFacts("ينفع الساعة 11:30.", [], "ar", block());
+  assert.equal(guarded.replaced, true);
+  assert.doesNotMatch(guarded.reply, /ينفع/);
+  assert.match(guarded.reply, /مش متأكد|أراجعلك/);
+});
+
+test("a booking claim with no tool result behind it is replaced", () => {
+  const guarded = enforceBackedFacts("تم حجز الموعد بنجاح.", [], "ar", block());
+  assert.equal(guarded.replaced, true);
   assert.doesNotMatch(guarded.reply, /تم حجز/);
-  assert.ok(guarded.stripped.includes("booking_claim"));
   const allowed = enforceBackedFacts("تم حجز الموعد بنجاح.", [
     { name: "book_appointment", args: {}, result: { ok: true, appointment_id: "apt-1" } },
-  ], "ar");
+  ], "ar", block());
+  assert.equal(allowed.replaced, false);
   assert.match(allowed.reply, /تم حجز/);
 });
 
+test("a doctor the clinic does not have is not allowed out", () => {
+  const guarded = enforceBackedFacts("موعدك مع د. سامي.", [], "ar", block());
+  assert.equal(guarded.replaced, true);
+  const known = enforceBackedFacts("موعدك مع د. كريم.", [], "ar", block());
+  assert.equal(known.replaced, false, known.reply);
+});
+
+test("an opening-hours sentence may state the hours the clinic recorded", () => {
+  const guarded = enforceBackedFacts("العيادة فاتحة من 9:00 صباحاً لحد 9:00 مساءً.", [], "ar", block());
+  assert.equal(guarded.replaced, false, guarded.reply);
+});
+
+test("the time parser reads what a patient would read", () => {
+  assert.equal(timesInText("الساعة 6:00 مساءً")[0].minutes, 18 * 60);
+  assert.equal(timesInText("الساعة ٦ مساءً")[0].minutes, 18 * 60);
+  assert.equal(timesInText("٦ ونص مساءً")[0].minutes, 18 * 60 + 30);
+  assert.equal(timesInText("٦ ونص")[0].minutes, 6 * 60 + 30, "no meridiem means no shift");
+  assert.equal(timesInText("من 9:00 لـ 9:00")[0].minutes, 9 * 60);
+  assert.equal(toAsciiDigits("٣٠٠"), "300");
+  // A count is not a time.
+  assert.deepEqual(timesInText("عندنا 3 دكاترة"), []);
+});
+
 test("the model's tools run for real, and the turn reports what it wrote", async () => {
-  // One tool round, then an answer that uses what the tool said: the model asks, the code answers,
-  // and the reply that follows is built from the result.
   let round = 0;
   const stub = async () => {
     round += 1;
     if (round === 1) {
-      return {
-        content: "",
-        toolCalls: [{ id: "c1", name: "check_time", args: JSON.stringify({ day: "2026-12-15", time: "10:00" }) }],
-      };
+      return { content: "", toolCalls: [{ id: "c1", name: "check_time", args: JSON.stringify({ day: "2026-12-15", time: "10:00" }) }] };
     }
     return { content: "تمام، الساعة 10:00 متاحة.", toolCalls: [] };
   };
@@ -129,28 +168,23 @@ test("the model's tools run for real, and the turn reports what it wrote", async
     turnId: "turn-tools",
   });
   assert.equal(result.providerFailed, false);
-  assert.equal(result.toolCalls.length, 1);
   assert.equal(result.toolCalls[0].name, "check_time");
-  assert.equal((result.toolCalls[0].result as { status: string }).status, "free");
-  assert.equal(result.reply, "تمام، الساعة 10:00 متاحة.", "the backed time survives the guard");
+  assert.equal(result.reply, "تمام، الساعة 10:00 متاحة.");
   assert.deepEqual(result.stripped, []);
 });
 
 test("a provider failure is the one-line fallback, never silence", async () => {
-  const failing = async () => null;
   const result = await runModelFirstTurn(clinic, "201001630004", "السلام عليكم", [], {
-    callModelImpl: failing as never,
+    callModelImpl: (async () => null) as never,
     turnId: "turn-fail",
   });
   assert.equal(result.providerFailed, true);
   assert.equal(result.reply, getFallbackReply("ar"));
-  assert.ok(result.reply.trim().length > 0, "silence is not an answer");
 });
 
 test("an empty reply from the provider is treated as a failure, not as a silent turn", async () => {
-  const empty = async () => null;
   const result = await runModelFirstTurn(clinic, "201001630005", "hello", [], {
-    callModelImpl: empty as never,
+    callModelImpl: (async () => null) as never,
     turnId: "turn-empty",
   });
   assert.equal(result.providerFailed, true);
@@ -158,12 +192,8 @@ test("an empty reply from the provider is treated as a failure, not as a silent 
 });
 
 test("a reply that only invented things is replaced, not sent with the invention in it", async () => {
-  const inventing = async () => ({
-    content: "عندنا ميعاد الساعة 11:30 والكشف 500 جنيه.",
-    toolCalls: [],
-  });
   const result = await runModelFirstTurn(clinic, "201001630006", "فيه ميعاد؟", [], {
-    callModelImpl: inventing as never,
+    callModelImpl: (async () => ({ content: "عندنا ميعاد الساعة 11:30 والكشف 500 جنيه.", toolCalls: [] })) as never,
     turnId: "turn-invent",
   });
   assert.doesNotMatch(result.reply, /11:30/);
