@@ -174,6 +174,9 @@ const NUMBER_WORDS: Record<string, number> = {
   // hundreds and thousands, the way a patient says a price
   ميه: 100, مية: 100, ميتين: 200, متين: 200, تلتميه: 300, تلاتميه: 300, ربعميه: 400, اربعميه: 400,
   خمسميه: 500, ستميه: 600, سبعميه: 700, تمنميه: 800, تسعميه: 900, الف: 1000, مليون: 1000000,
+  // the same hundreds said with a «ـميت» ending: «بخمسميت جنيه» is 500 (2026-12-18, verifier)
+  ميت: 100, تلتميت: 300, تلاتميت: 300, ربعميت: 400, اربعميت: 400, خمسميت: 500, ستميت: 600,
+  سبعميت: 700, تمنميت: 800, تسعميت: 900, الفين: 2000,
   // English words that appear in a mixed sentence
   one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
   eleven: 11, twelve: 12, twenty: 20, thirty: 30, forty: 40, fifty: 50, hundred: 100,

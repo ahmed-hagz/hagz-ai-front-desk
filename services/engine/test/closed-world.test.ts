@@ -171,3 +171,15 @@ test("a claim about being open now is checked against the clock, not the day", (
   assert.equal(noClock.replaced, true);
   assert.ok(noClock.stripped.includes("open_now_unverified"));
 });
+
+test("a price said as a number word is read as a price, not passed over", () => {
+  // The clinic records 300 for «كشف» in this fixture.
+  const wrong = guarded("الكشف بخمسميت جنيه.");
+  assert.equal(wrong.replaced, true);
+  assert.ok(wrong.stripped.includes("price:500"));
+  const right = guarded("الكشف بتلتميت جنيه.");
+  assert.equal(right.replaced, false, right.reply);
+  const bare = guarded("الكشف بخمسمية جنيه.");
+  assert.equal(bare.replaced, true);
+  assert.ok(bare.stripped.includes("price:500"));
+});
