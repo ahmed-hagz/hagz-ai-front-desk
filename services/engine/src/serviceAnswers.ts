@@ -16,7 +16,7 @@ const TREATMENT_WORDS: Array<{ asked: RegExp; listed: string[] }> = [
     asked: /sensitive teeth|tooth sensitivity|sensitive tooth|حساسية الأسنان|حساسية اسنان|الأسنان الحساسة|اسناني حساسة|أسناني حساسة/i,
     listed: ["حساسية", "sensitive"],
   },
-  { asked: /cleaning|scale and polish|تنظيف الأسنان|تنظيف اسنان|جير/i, listed: ["تنظيف", "cleaning", "جير"] },
+  { asked: /cleaning|scale and polish|تنظيف الأسنان|تنظيف اسنان|تنظيف|جير/i, listed: ["تنظيف", "cleaning", "جير"] },
   { asked: /whitening|bleach|تبييض/i, listed: ["تبييض", "whitening"] },
   { asked: /filling|حشو/i, listed: ["حشو", "filling"] },
   { asked: /root canal|علاج عصب|عصب/i, listed: ["عصب", "root canal"] },
@@ -78,6 +78,41 @@ export function serviceFromClinic(
   // visit), which is why `words` is required rather than the generic "do you…" shape alone.
   if (!matched.length) return { answer: "", known: false, lookedUp: !!words || !!askedTreatment(said) };
 
+  // A patient who names two treatments must not be answered with one price as if it were the
+  // total, and no sum may be invented: the clinic recorded two separate prices, not one
+  // (2026-12-18, parent). Every treatment the message names is answered on its own line.
+  const named = TREATMENT_WORDS.filter((entry) => entry.asked.test(said));
+  const picks: Array<{ name: string; description: string }> = [];
+  for (const entry of named) {
+    const found = services.find((candidate) =>
+      entry.listed.some((term) => normIncludes(`${candidate.name} ${candidate.description}`, term)),
+    );
+    if (found && !picks.some((pick) => normalizeArabicLetters(pick.name) === normalizeArabicLetters(found.name))) {
+      picks.push(found);
+    }
+  }
+  if (picks.length > 1) {
+    const priced = picks.map((pick) => {
+      const row = prices.find((p) => normalizeArabicLetters(p.service) === normalizeArabicLetters(pick.name));
+      return { name: pick.name, price: row ? `${row.price} ${row.currency}` : null };
+    });
+    const missing = priced.some((entry) => entry.price === null);
+    const list =
+      lang === "en"
+        ? priced.map((entry) => (entry.price ? `${entry.name} (${entry.price})` : `${entry.name} (price not recorded)`))
+        : priced.map((entry) => (entry.price ? `${entry.name} بـ ${entry.price}` : `${entry.name} (السعر مش مسجل عندنا)`));
+    const joined =
+      lang === "en"
+        ? list.length === 2
+          ? `${list[0]} and ${list[1]}`
+          : `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`
+        : list.join(" و");
+    const answer =
+      lang === "en"
+        ? `Yes, we offer ${joined}.${missing ? " One of them has no price on file, so the team will confirm it." : ""} Which one would you like to book?`
+        : `أيوه، بنقدم ${joined}.${missing ? " سعر واحد منهم مش مسجل عندنا، والفريق هيأكدلك." : ""} تحب أحجزلك أنهي واحد؟`;
+    return { answer, known: true, service: priced.map((entry) => entry.name).join(" + ") };
+  }
   const service = matched[0];
   const price = prices.find((p) => normalizeArabicLetters(p.service) === normalizeArabicLetters(service.name));
   const priceLine = price
