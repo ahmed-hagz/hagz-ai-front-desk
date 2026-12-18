@@ -145,7 +145,9 @@ const HOURS_WORDS = /(?:فاتحة|فاتحين|مقفولة|مقفول|مغلق
 const CLOSED_WORDS = /(?:مقفول|مقفولة|مغلق|مغلقة|إجازة|اجازة|closed|off)/i;
 const ADDRESS_CLAIM = /(?:العيادة\s+في|العياده\s+في|عنواننا|مكاننا|the clinic is in|we are (?:in|at)|our address is)/i;
 /** «we have no doctor by that name»: a denial of existence, not a claim about her. */
-const DOCTOR_DENIAL = /(?:مفيش|مافيش|مش\s*عندنا|لا\s*يوجد|there\s+is\s+no|we\s+don'?t\s+have|no\s+(?:doctor|dentist))/i;
+const DOCTOR_DENIAL = /(?:مفيش|مافيش|مش\s*عندنا|لا\s*يوجد|there\s+is\s+no|we\s+(?:don'?t|do\s+not)\s+have|we\s+have\s+no|no\s+(?:doctor|dentist))/i;
+/** The name a denial is about: «اسمها سارة», «called Sara». */
+const DENIED_NAME = /(?:اسمها|اسمه|باسم|called|named)\s+([\u0600-\u06FFA-Za-z]{2,20})/i;
 // «د.» and «دكتور» as a title, never a bare «د» inside a word.
 const DOCTOR_MENTION = /(?<![\u0600-\u06FF])(?:د\.|دكتور|دكتورة|Dr\.?)\s*([\u0600-\u06FFA-Za-z][\u0600-\u06FFA-Za-z]{1,20})/g;
 
@@ -355,7 +357,7 @@ const DURATION_WORDS = /(?:بياخد|بتاخد|بيستغرق|بتستغرق|�
 const FREE_WORDS = /(?:مجاني|مجانا|ببلاش|فري|free|خصم|discount|عرض\s*خاص)/i;
 const OPEN_WORDS = /(?:فاتحه|فاتحين|مفتوح|بنفتح|بيفتح|شغالين|بنشتغل|open)/i;
 const EVERY_DAY = /(?:كل\s*يوم|يوميا|every\s*day|daily)/i;
-const OFFER_VERB = /(?:بنعمل|بنعمله|بنعملك|بنقدم|بنوفر|we\s+offer|we\s+do\b|we\s+provide)/i;
+const OFFER_VERB = /(?:بنعمل|بنعمله|بنعملك|بنقدم|بنوفر|we\s+offer|we\s+provide)/i;
 const DOCTOR_SCHEDULE = /(?:بتشتغل|بيشتغل|بيداوم|بتداوم|موجود|شيفت|shift|schedule|available|بيبدا|بتبدا)/i;
 /** Leave, in the words a patient or the model uses for it (2026-12-18, verifier). */
 const LEAVE_WORDS = /(?:اجازه|leave|مسافر|مش\s*موجود|مش\s*متاح|عطله|\boff\b)/i;
@@ -618,18 +620,34 @@ export function enforceBackedFacts(
   if (CANCEL_CLAIM.test(normalised) && !cancelled) stripped.push("cancel_claim");
   const known = (clinic?.doctors ?? []).map((doctor) => doctor.name.replace(/\s+/g, " ").trim());
   if (known.length) {
+    // Folded on both sides: the roster says «سارة» and a reply may say «ساره», and they are the
+    // same doctor (2026-12-18).
     const knownWords = known.map((name) =>
-      name.replace(/^(?:د\.?|دكتور|دكتورة|Dr\.?)\s*/i, "").replace(/\s+/g, " ").trim().split(" ")[0],
+      foldArabic(name).replace(/^(?:د\.?|دكتور|دكتورة|dr\.?)\s*/i, "").replace(/\s+/g, " ").trim().split(" ")[0],
     );
     // A sentence that denies the clinic has a doctor by that name is not a claim about her
     // (2026-12-18, verifier): «مفيش دكتورة اسمها سارة عندنا» is true, and answering it with
     // "I am not sure" is the clinic looking evasive. The leave guard still bites on «في أجازة».
+    const onRoster = (name: string): boolean => {
+      const bare = foldArabic(name).replace(/^(?:د|دكتور|دكتورة|dr)\.?\s*/i, "").replace(/\s+/g, " ").trim();
+      if (!bare) return false;
+      return knownWords.some((word) => word && (word === bare || word.startsWith(bare) || bare.startsWith(word)));
+    };
     for (const sentence of sentencesOf(reply)) {
-      if (DOCTOR_DENIAL.test(foldArabic(sentence))) continue;
+      // A denial is skipped only when it is true. At a clinic that does have that doctor, saying it
+      // has none is the clinic denying its own staff, which is the worse direction (2026-12-18).
+      if (DOCTOR_DENIAL.test(foldArabic(sentence))) {
+        const candidates = [
+          ...Array.from(sentence.matchAll(new RegExp(DENIED_NAME.source, "gi")), (match) => match[1]),
+          ...Array.from(toAsciiDigits(sentence).matchAll(DOCTOR_MENTION), (match) => match[1]),
+        ];
+        const falseDenial = candidates.find((candidate) => onRoster(candidate));
+        if (falseDenial) stripped.push(`doctor_denial_false:${falseDenial.trim()}`);
+        continue;
+      }
       for (const match of toAsciiDigits(sentence).matchAll(DOCTOR_MENTION)) {
         const bare = match[1].replace(/\s+/g, " ").trim();
-        const matchesKnown = knownWords.some((word) => word && (word === bare || word.startsWith(bare) || bare.startsWith(word)));
-        if (!matchesKnown) stripped.push(`doctor:${match[0].trim()}`);
+        if (!onRoster(bare)) stripped.push(`doctor:${match[0].trim()}`);
       }
     }
   }

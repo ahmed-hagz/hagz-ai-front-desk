@@ -198,18 +198,33 @@ test("a doctor's leave is not recorded, so it is not stated", () => {
   assert.equal(guarded("د. سارة موجودة الساعة 4.", backed).replaced, false);
 });
 
-test("a true denial that the clinic has such a doctor is not replaced", () => {
-  // The clinic has د. سارة, not a doctor called سارة under another title; the denial is true.
-  const denial = guarded("مفيش دكتورة اسمها سارة عندنا.");
-  assert.equal(denial.replaced, false, denial.reply);
-  const english = guarded("We don't have a doctor called Sara.");
-  assert.equal(english.replaced, false, english.reply);
-  // A claim that an unknown doctor exists is still caught.
-  const invented = guarded("د. مجهول موجود عندنا.");
+test("a denial is judged against the clinic's own doctor list, in both languages", () => {
+  // Two rosters: one with د. سارة, one without her.
+  const hasSara = { ...clinic };
+  const noSara = { ...clinic, doctors: [{ name: "د. منى" }] };
+  const at = (reply: string, roster: unknown, lang: "ar" | "en" = "ar") =>
+    enforceBackedFacts(reply, [], lang, roster as never);
+
+  // Arabic, true denial: the clinic really has no doctor by that name, so it may say so.
+  const arTrue = at("مفيش دكتورة اسمها سارة عندنا.", noSara);
+  assert.equal(arTrue.replaced, false, arTrue.reply);
+
+  // Arabic, false denial: it does have her, so denying her is the clinic contradicting its roster.
+  const arFalse = at("مفيش دكتورة اسمها سارة عندنا.", hasSara);
+  assert.equal(arFalse.replaced, true);
+  assert.ok(arFalse.stripped.some((item) => item.startsWith("doctor_denial_false")));
+
+  // English, contraction and written-out form, both true denials: neither is replaced.
+  for (const denial of ["We don't have a doctor called Sara.", "We do not have a doctor called Sara."]) {
+    const english = at(denial, noSara, "en");
+    assert.equal(english.replaced, false, `«${denial}» was replaced: ${english.reply}`);
+  }
+
+  // The guards that must keep biting around it.
+  const invented = at("د. مجهول موجود عندنا.", hasSara);
   assert.equal(invented.replaced, true);
   assert.ok(invented.stripped.some((item) => item.startsWith("doctor:")));
-  // And a leave claim about a real doctor still bites.
-  assert.equal(guarded("د. سارة في أجازة الأسبوع ده.").replaced, true);
+  assert.equal(at("د. سارة في أجازة الأسبوع ده.", hasSara).replaced, true);
 });
 
 test("a closure claim about tomorrow is checked against tomorrow's hours", () => {
