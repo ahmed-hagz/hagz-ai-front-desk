@@ -64,6 +64,7 @@ import {
   type MessageCreated,
   DEFAULT_GATEWAY_URL,
 } from "@ai-front-desk/contracts";
+import { runModelFirstTurn } from "./modelTurn.js";
 import { askLLM, withLlmTurnBudget, formatTime12h, toEnglishClinicName, toEnglishDoctor, toEnglishService, priceFacts, currencyAr, slotPeriod, claimsBooking, takeLastLlmUsage, renderProposedSlotContext, renderOfferedSlotsContext, type LlmReply } from "./llm.js";
 import { getDbInstance } from "./db.js";
 import { getUsageToday, recordTurn } from "./db/usage.js";
@@ -3734,6 +3735,39 @@ async function handleTextMessageInner(
   const clinic = activeClinic;
   const tz = activeClinic.tz || "Africa/Cairo";
   const targetClinicId = activeClinic.id;
+
+  // ── The model-first engine (2026-12-18) ───────────────────────────────────────────────────────
+  // Chosen by ENGINE_MODE, default "rules". The rule engine below is untouched and is the way back:
+  // one environment variable, no revert. Everything deterministic stays outside this branch — the
+  // inbound kind gate, the outbound proof gate, the empty-body rule and the queue all run before a
+  // turn ever reaches here, and none of them reads this flag.
+  if ((process.env.ENGINE_MODE ?? "rules") === "model") {
+    const priorState = getConversationStateAnyForm(msg.phone, activeClinic.id);
+    const priorHistory = ((priorState?.context?.history ?? []) as Array<{ role: "user" | "assistant"; content: string }>)
+      .filter((turn) => turn && (turn.role === "user" || turn.role === "assistant") && String(turn.content ?? "").trim());
+    const patientText = String(msg.msgText ?? "");
+    const result = await runModelFirstTurn(activeClinic, msg.phone, patientText, priorHistory);
+    try {
+      upsertConversationState(
+        msg.phone,
+        {
+          state: (priorState?.state ?? "welcome") as never,
+          context: {
+            ...(priorState?.context ?? {}),
+            history: [...priorHistory, { role: "user", content: patientText }, { role: "assistant", content: result.reply }],
+          },
+        },
+        activeClinic.id,
+      );
+    } catch (err) {
+      logger.warn({ err, clinic_id: activeClinic.id }, "model-first turn could not persist its history");
+    }
+    logger.info(
+      { clinic_id: activeClinic.id, tools: result.toolCalls.map((call: { name: string }) => call.name), stripped: result.stripped, providerFailed: result.providerFailed },
+      "model-first turn",
+    );
+    return result.reply;
+  }
 
   // An appointment that ended and nobody attended to is marked before this turn is answered
   // (2026-12-13): the only writer of a no-show used to be the patient's own message, so a patient
