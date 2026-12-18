@@ -342,6 +342,8 @@ const OPEN_WORDS = /(?:فاتحه|فاتحين|مفتوح|بنفتح|بيفتح|
 const EVERY_DAY = /(?:كل\s*يوم|يوميا|every\s*day|daily)/i;
 const OFFER_VERB = /(?:بنعمل|بنعمله|بنعملك|بنقدم|بنوفر|we\s+offer|we\s+do|we\s+provide)/i;
 const DOCTOR_SCHEDULE = /(?:بتشتغل|بيشتغل|بيداوم|بتداوم|موجود|شيفت|shift|schedule|available|بيبدا|بتبدا)/i;
+/** Leave, in the words a patient or the model uses for it (2026-12-18, verifier). */
+const LEAVE_WORDS = /(?:اجازه|leave|مسافر|مش\s*موجود|مش\s*متاح|عطله|\boff\b)/i;
 /** Service nouns a clinic either records or does not: naming one is a claim about what it offers. */
 const SERVICE_NOUNS = /(?:تبييض|بليتشينج|whitening|تقويم|braces|زرع|implants?|خلع|حشو|filling|تنظيف|cleaning|عصب|root\s*canal|تركيب|فينير|veneers|زيركون|zirconia|هوليوود\s*سمايل)/i;
 
@@ -432,6 +434,15 @@ export function closedWorldClaims(
     if (FREE_WORDS.test(folded)) {
       claims.push("price_not_recorded:free");
       continue;
+    }
+    // A doctor's leave is not in the record either: nothing stores it, so a statement about it is
+    // a claim the block cannot back (2026-12-18, verifier: «د. النور في أجازة الأسبوع ده»).
+    if (LEAVE_WORDS.test(folded) && doctorNames.length) {
+      const away = doctorNames.find((name) => folded.includes(name) || folded.includes(name.split(/\s+/).pop() ?? ""));
+      if (away && !toolText.includes(away)) {
+        claims.push("doctor_leave_not_recorded");
+        continue;
+      }
     }
     if (DOCTOR_SCHEDULE.test(folded) && doctorNames.length) {
       const named = doctorNames.find((name) => folded.includes(name) || folded.includes(name.split(/\s+/).pop() ?? ""));

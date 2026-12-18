@@ -183,3 +183,17 @@ test("a price said as a number word is read as a price, not passed over", () => 
   assert.equal(bare.replaced, true);
   assert.ok(bare.stripped.includes("price:500"));
 });
+
+test("a doctor's leave is not recorded, so it is not stated", () => {
+  const result = guarded("د. سارة في أجازة الأسبوع ده.");
+  assert.equal(result.replaced, true);
+  assert.ok(result.stripped.includes("doctor_leave_not_recorded"));
+  // A tool result that names her is a source, so the claim can stand.
+  const backed: ToolCallRecord[] = [
+    { name: "check_time", args: {}, result: { ok: true, status: "free", doctor: "د. سارة", time: "16:00" } },
+  ];
+  const allowed = guarded("د. سارة في أجازة الأسبوع ده.", backed);
+  assert.equal(allowed.replaced, false, allowed.reply);
+  // And it must not touch a statement that is not about leave.
+  assert.equal(guarded("د. سارة موجودة الساعة 4.", backed).replaced, false);
+});
