@@ -341,7 +341,14 @@ function parseJsonArray<T>(raw: string | null | undefined): T[] {
   }
 }
 
-/** Insert or replace the single clinic (id = 1). Returns the stored row. */
+/**
+ * Insert or replace the single clinic (id = 1). Returns the stored row.
+ *
+ * WARNING (2026-12-18, learned twice the hard way): this REPLACES clinic id 1. A test that needs a
+ * second clinic must not call this — it will silently rewrite the clinic every other case is using,
+ * and later cases then run against the wrong hours, the wrong doctors and the wrong prices. Insert a
+ * new tenant with createClinic instead, which assigns its own id.
+ */
 /** Set the number the owner is alerted on. Empty clears it; there is no fallback number. */
 export function setClinicAlertPhone(clinicId: number, phone: string): void {
   getDbInstance().prepare("UPDATE clinic SET alert_phone = ? WHERE id = ?").run(String(phone ?? "").trim(), clinicId);

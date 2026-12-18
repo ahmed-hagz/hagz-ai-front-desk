@@ -88,7 +88,7 @@ test("the profile says not_recorded when the clinic never filled the field", () 
 });
 
 test("check_time answers free for a real slot and never returns a slot list as truth", () => {
-  const result = checkTime(clinic, "2026-12-15", "10:00");
+  const result = checkTime(clinic, "2026-12-15", "10:00", null, "t-1");
   assert.equal(result.ok, true);
   assert.equal(result.status, "free");
   assert.deepEqual(result.nearest, []);
@@ -96,7 +96,7 @@ test("check_time answers free for a real slot and never returns a slot list as t
 
 test("check_time refuses with a reason and the nearest free times", () => {
   // Outside the clinic's hours.
-  const early = checkTime(clinic, "2026-12-16", "07:00");
+  const early = checkTime(clinic, "2026-12-16", "07:00", null, "t-1");
   assert.equal(early.ok, false);
   assert.equal(early.status, "outside_hours");
   assert.ok(early.nearest.length > 0, "a refusal always offers the nearest free times");
@@ -104,11 +104,11 @@ test("check_time refuses with a reason and the nearest free times", () => {
   assert.ok(early.nearest[0].day >= "2026-12-15");
 
   // A minute that is not on the clinic's grid.
-  const offGrid = checkTime(clinic, "2026-12-15", "10:07");
+  const offGrid = checkTime(clinic, "2026-12-15", "10:07", null, "t-1");
   assert.equal(offGrid.status, "off_grid");
 
   // A day already gone, and a day past the booking horizon.
-  assert.equal(checkTime(clinic, "2026-12-14", "10:00").status, "past");
+  assert.equal(checkTime(clinic, "2026-12-14", "10:00", null, "t-1").status, "past");
   const horizon = createClinic({
     name: "عيادة أفق",
     address: "x",
@@ -118,7 +118,7 @@ test("check_time refuses with a reason and the nearest free times", () => {
     tz: "Africa/Cairo",
     booking_horizon_days: 3,
   } as never) as Clinic;
-  assert.equal(checkTime(horizon, "2026-12-25", "10:00").status, "beyond_horizon");
+  assert.equal(checkTime(horizon, "2026-12-25", "10:00", null, "t-1").status, "beyond_horizon");
 });
 
 test("check_time says closed_day on a day the clinic is shut", () => {
@@ -130,7 +130,7 @@ test("check_time says closed_day on a day the clinic is shut", () => {
     slot_minutes: 30,
     tz: "Africa/Cairo",
   } as never) as Clinic;
-  const result = checkTime(closed, "2026-12-16", "10:00");
+  const result = checkTime(closed, "2026-12-16", "10:00", null, "t-1");
   assert.equal(result.ok, false);
   assert.equal(result.status, "closed_day");
 });
@@ -144,7 +144,7 @@ test("a time already booked is taken, not free", () => {
     end_at: "2026-12-15T11:30:00",
     status: "confirmed",
   });
-  const result = checkTime(clinic, "2026-12-15", "11:00");
+  const result = checkTime(clinic, "2026-12-15", "11:00", null, "t-1");
   assert.equal(result.ok, false);
   assert.equal(result.status, "taken");
   assert.ok(result.nearest.every((slot) => slot.time !== "11:00"));
@@ -274,7 +274,7 @@ test("the schemas the model is given name every tool and describe the two differ
 
 test("a doctor the clinic does not have is refused, and no row is written naming them", () => {
   const stranger = "د. مجهول";
-  const check = checkTime(clinic, "2026-12-16", "10:00", stranger, undefined, "turn-x");
+  const check = checkTime(clinic, "2026-12-16", "10:00", stranger, "turn-x");
   assert.equal(check.ok, false);
   assert.equal(check.status, "unknown_doctor");
   assert.equal(check.doctor, null, "the raw doctor string never comes back in a result");
@@ -328,14 +328,14 @@ test("beyond_horizon says there is nowhere to send the patient, instead of an em
     tz: "Africa/Cairo",
     booking_horizon_days: 1,
   } as never) as Clinic;
-  const result = checkTime(short, "2026-12-30", "10:00");
+  const result = checkTime(short, "2026-12-30", "10:00", null, "t-1");
   assert.equal(result.ok, false);
   assert.equal(result.status, "beyond_horizon");
   assert.equal(result.has_nearest, false);
   assert.equal(result.nearest.length, 0);
   assert.match(String(result.nearest_note), /horizon/);
   // And a search inside the horizon still finds the real slots.
-  const inside = checkTime(short, "2026-12-16", "10:00");
+  const inside = checkTime(short, "2026-12-16", "10:00", null, "t-1");
   assert.equal(inside.ok, true);
 });
 
@@ -358,7 +358,7 @@ test("a price of zero is not a free service", () => {
 test("every tool result carries the turn it belongs to", () => {
   const booked = runClinicTool("book_appointment", { day: "2026-12-17", time: "13:00", name: "ن" }, { clinicId: clinic.id, phone: "201001620040", turnId: "turn-abc" }) as { turn_id?: string };
   assert.equal(booked.turn_id, "turn-abc");
-  const checked = checkTime(clinic, "2026-12-17", "14:00", null, undefined, "turn-abc") as { turn_id?: string };
+  const checked = checkTime(clinic, "2026-12-17", "14:00", null, "turn-abc") as { turn_id?: string };
   assert.equal(checked.turn_id, "turn-abc");
   const escalated = runClinicTool("escalate_to_staff", { reason: "not_recorded", what_the_patient_asked: "سؤال" }, { clinicId: clinic.id, phone: "201001620040", turnId: "turn-abc" }) as { turn_id?: string };
   assert.equal(escalated.turn_id, "turn-abc");

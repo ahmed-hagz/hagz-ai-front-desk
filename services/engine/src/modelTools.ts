@@ -14,6 +14,15 @@
  * Nothing in this file calls a model. It is deterministic, and it is the source of truth for the
  * reply guards in section 3 of the plan: a time, a price or a booking id in a reply is allowed only
  * when a tool result in this turn carried it.
+ *
+ * INVARIANT — one writer (2026-12-18, agreed with the parent and recorded here so it stops being an
+ * accident): the engine process is the only writer of appointments. Every booking, cancellation and
+ * reschedule goes through the tools in this file, inside one BEGIN IMMEDIATE transaction, and no
+ * other process writes the appointment table — not the scheduler, not a second gateway, not a
+ * dashboard action outside this path. The transaction proof is single-process and single-connection,
+ * which is exactly why the process boundary has to be the rule: a second writer would make the
+ * check-and-write atomic only against itself. Anything that needs to write an appointment calls this
+ * module, or it does not write one.
  */
 import { engineNowMs } from "@ai-front-desk/contracts";
 import {
@@ -231,9 +240,9 @@ export function checkTime(
   clinic: Clinic,
   day: string,
   time: string,
-  doctorRaw?: string | null,
+  doctorRaw: string | null | undefined,
+  turnId: string,
   now: Date = new Date(engineNowMs()),
-  turnId = "",
 ): CheckTimeResult {
   // A doctor the clinic does not have is refused, never carried (2026-12-18, verifier): the raw
   // string used to fall through into a confirmed row naming a doctor who does not exist, and into a
@@ -332,12 +341,12 @@ export function bookAppointment(
   day: string,
   time: string,
   name: string,
-  doctorRaw?: string | null,
-  turnId = "",
+  doctorRaw: string | null | undefined,
+  turnId: string,
 ): BookResult {
   const cleanName = String(name ?? "").trim().slice(0, 80);
   if (!cleanName) return { ok: false, reason: "not_recorded", detail: "a booking needs a patient name", turn_id: turnId };
-  const checked = checkTime(clinic, day, time, doctorRaw, new Date(engineNowMs()), turnId);
+  const checked = checkTime(clinic, day, time, doctorRaw, turnId, new Date(engineNowMs()));
   if (!checked.ok) return { ok: false, reason: checked.status, turn_id: turnId };
   const start = naive(day, time);
   const end = new Date(new Date(`${start}Z`).getTime() + (clinic.slot_minutes || 20) * 60_000)
@@ -400,7 +409,7 @@ export function rescheduleAppointment(
   if (!id || !active || active.id !== id) {
     return { ok: false, reason: "not_recorded", detail: "no such appointment for this phone", turn_id: ctx.turnId };
   }
-  const checked = checkTime(clinic, day, time, active.doctor_name ?? null, new Date(engineNowMs()), ctx.turnId);
+  const checked = checkTime(clinic, day, time, active.doctor_name ?? null, ctx.turnId, new Date(engineNowMs()));
   if (!checked.ok) return { ok: false, reason: checked.status, turn_id: ctx.turnId };
   const start = naive(day, time);
   const end = new Date(new Date(`${start}Z`).getTime() + (clinic.slot_minutes || 20) * 60_000)
@@ -455,7 +464,7 @@ export function runClinicTool(name: string, args: Record<string, unknown>, ctx: 
     case "get_clinic_profile":
       return clinicProfile(clinic);
     case "check_time":
-      return checkTime(clinic, String(args.day ?? ""), String(args.time ?? ""), (args.doctor as string) ?? null, new Date(engineNowMs()), ctx.turnId);
+      return checkTime(clinic, String(args.day ?? ""), String(args.time ?? ""), (args.doctor as string) ?? null, ctx.turnId);
     case "check_availability":
       return checkAvailability(clinic, String(args.day_from ?? ""), String(args.day_to ?? ""), (args.doctor as string) ?? null);
     case "book_appointment":
