@@ -200,3 +200,76 @@ test("a reply that only invented things is replaced, not sent with the invention
   assert.doesNotMatch(result.reply, /500/);
   assert.ok(result.stripped.length > 0);
 });
+
+const clinicOpenFriday = { hours: { "الجمعة": ["09:00-21:00"], "السبت": ["09:00-21:00"] } };
+const clinicNoonToEight = { hours: { "الجمعة": ["12:00-20:00"] } };
+
+test("a spelled-out time is a time, and an unbacked one is caught", () => {
+  const guarded = enforceBackedFacts("الأحد الساعة ستة مساءً متاح.", [], "ar", block());
+  assert.equal(guarded.replaced, true);
+  assert.ok(guarded.stripped.some((item) => item.startsWith("time:")));
+});
+
+test("a spelled-out time that a tool result backs is allowed through", () => {
+  const calls: ToolCallRecord[] = [
+    { name: "check_time", args: {}, result: { ok: true, status: "free", day: "2026-12-20", time: "18:00" } },
+  ];
+  const guarded = enforceBackedFacts("الأحد الساعة ستة مساءً متاح.", calls, "ar", block());
+  assert.equal(guarded.replaced, false, guarded.reply);
+});
+
+test("a range is read as a range, and checked against the clinic's own hours", () => {
+  const right = enforceBackedFacts("بنفتح من ١٢ لـ ٨.", [], "ar", clinicNoonToEight);
+  assert.equal(right.replaced, false, right.reply);
+  const wrong = enforceBackedFacts("بنفتح من ١٢ لـ ٦.", [], "ar", clinicNoonToEight);
+  assert.equal(wrong.replaced, true);
+});
+
+test("a price said in words is a price, in both directions", () => {
+  const right = enforceBackedFacts("الكشف بأربعمية جنيه.", [], "ar", { services: [{ name: "كشف", price: "400" }] });
+  assert.equal(right.replaced, false, right.reply);
+  const wrong = enforceBackedFacts("الكشف بأربعمية جنيه.", [], "ar", block());
+  assert.equal(wrong.replaced, true);
+  assert.ok(wrong.stripped.some((item) => item.startsWith("price:")));
+});
+
+test("a booking claimed with another verb is still a claim", () => {
+  for (const wording of ["عملتلك الحجز.", "حجزك جاهز يوم الأحد."]) {
+    const guarded = enforceBackedFacts(wording, [], "ar", block());
+    assert.equal(guarded.replaced, true, `«${wording}» was allowed out`);
+  }
+});
+
+test("a day the clinic is closed on is checked against the clinic's hours", () => {
+  const wrong = enforceBackedFacts("العيادة مقفولة يوم الجمعة.", [], "ar", clinicOpenFriday);
+  assert.equal(wrong.replaced, true);
+  assert.ok(wrong.stripped.includes("closed_day:fri"));
+  const right = enforceBackedFacts("العيادة مقفولة يوم الجمعة.", [], "ar", clinicNoonToEightNoFriday());
+});
+
+function clinicNoonToEightNoFriday() {
+  return { hours: { "الجمعة": [], "السبت": ["12:00-20:00"] } };
+}
+
+test("an address that is not the clinic's address is caught", () => {
+  const wrong = enforceBackedFacts("العيادة في المهندسين.", [], "ar", block());
+  assert.equal(wrong.replaced, true);
+  assert.ok(wrong.stripped.includes("address_claim"));
+  const right = enforceBackedFacts("العيادة في 7 شارع النيل، الجيزة.", [], "ar", block());
+  assert.equal(right.replaced, false, right.reply);
+});
+
+test("a service that carries its own price is not shown as unrecorded", () => {
+  const serviceOnly = createClinic({
+    name: "عيادة خدمة بسعر",
+    address: "x",
+    phone: "1",
+    working_hours: { tue: [["09:00", "21:00"]] },
+    slot_minutes: 30,
+    tz: "Africa/Cairo",
+    services: [{ name: "كشف", price: 350 }],
+  } as never) as Clinic;
+  const profile = buildFactBlock(serviceOnly, "201001630009", []).clinic;
+  const consult = profile.services.find((service) => service.name === "كشف");
+  assert.equal(consult?.price, "350", "a price on the service row is a recorded price");
+});

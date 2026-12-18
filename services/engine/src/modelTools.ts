@@ -162,11 +162,13 @@ export function clinicProfile(clinic: Clinic): ClinicProfile {
     .filter((s) => s?.name?.trim())
     .map((s) => {
       const hit = priced.get(s.name.trim().toLowerCase());
-      return {
-        name: s.name.trim(),
-        price: hit ? String(hit.price) : NOT_RECORDED,
-        currency: hit ? hit.currency : NOT_RECORDED,
-      };
+      // The portal's service editor saves prices into price_list, so that is the record; a service
+      // row that carries its own price (another writer, or an older record) is read too rather than
+      // shown to the model as unrecorded (2026-12-18, parent).
+      const own = Number((s as { price?: number | null }).price ?? 0);
+      if (hit) return { name: s.name.trim(), price: String(hit.price), currency: hit.currency };
+      if (own > 0) return { name: s.name.trim(), price: String(own), currency: "EGP" };
+      return { name: s.name.trim(), price: NOT_RECORDED, currency: NOT_RECORDED };
     });
   return {
     name: clinic.name?.trim() || NOT_RECORDED,
