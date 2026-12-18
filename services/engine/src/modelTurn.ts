@@ -210,6 +210,26 @@ export function spellNumbers(text: string): string {
   return out;
 }
 
+/**
+ * The words a patient puts after an hour (2026-12-18). «عصر», «بالليل», «الظهر» and «الصبح» were
+ * missing, so «تلاتة عصر» was read as 03:00 and «من ٩ الصبح لـ ٥» was not read as a range at all.
+ * A bare «م» and «ص» need a token boundary: inside «متاحة» and «الموعد» they are just letters.
+ */
+const MERIDIEM_SOURCE =
+  "مساءً?|مساء|بعد\\s*الضهر|بعد\\s*الظهر|pm|م(?=[\\s.،,؟!]|$)|صباحاً?|صباح|الصبح|الصباح|am|ص(?=[\\s.،,؟!]|$)|عصراً?|عصر|العصر|بالليل|الليل|العشية|العشيه|الظهر|ظهراً|ظهرا|ظهر|بعد\\s*الضهر";
+
+function bareMarker(word: string): string {
+  return String(word ?? "").toLowerCase().replace(/[\s\u064b-\u0652\u0670\u0640]/g, "").replace(/[أإآٱ]/g, "ا").replace(/ى/g, "ي").replace(/ة/g, "ه");
+}
+
+function isPmMarker(word: string): boolean {
+  return /^(?:مساء|مساءا|بعدالضهر|بعدالظهر|pm|م|عصر|عصرا|العصر|بالليل|الليل|العشيه|الظهر|ظهرا|ظهر)$/.test(bareMarker(word));
+}
+
+function isAmMarker(word: string): boolean {
+  return /^(?:صباح|صباحا|الصبح|الصباح|am|ص)$/.test(bareMarker(word));
+}
+
 interface TimeMention {
   minutes: number;
   raw: string;
@@ -233,24 +253,33 @@ export function timesInText(text: string): TimeMention[] {
     const tail = normalised.slice(tailStart, tailStart + 16);
     const half = /^\s*(?:ونص|و\s*نص)/.test(tail);
     const afterHalf = half ? tail.replace(/^\s*(?:ونص|و\s*نص)/, "") : tail;
-    const meridiem = /^\s*(مساءً?|مساء|بعد\s*الضهر|بعد\s*الظهر|pm|م(?=[\s.،,؟!]|$)|صباحاً?|صباح|am|ص(?=[\s.،,؟!]|$))/i.exec(afterHalf)?.[1] ?? "";
+    const meridiem = new RegExp(`^\\s*(${MERIDIEM_SOURCE})`, "i").exec(afterHalf)?.[1] ?? "";
     if (minute === null && !half && !meridiem) continue; // «عندنا 3 دكاترة» is not a time
     if (hour > 23) continue;
     let total = hour * 60 + (minute ?? 0) + (half ? 30 : 0);
-    const bare = meridiem.toLowerCase().replace(/\s+/g, "");
-    const isPm = /^(?:مساء|pm|بعدالضهر|بعدالظهر|م)$/.test(bare);
-    const isAm = /^(?:صباح|am|ص)$/.test(bare);
+    const isPm = isPmMarker(meridiem);
+    const isAm = isAmMarker(meridiem);
     if (isPm && hour < 12) total += 12 * 60;
     if (isAm && hour === 12) total -= 12 * 60;
     if (total < 0 || total >= 24 * 60) continue;
     found.push({ minutes: total, raw: (match[0] + (half ? " ونص" : "") + (meridiem ? ` ${meridiem}` : "")).trim() });
   }
   // A range whose end is smaller than its start means the afternoon: «من ١٢ لـ ٨» is 12:00-20:00.
-  const range = /(\d{1,2})(?::(\d{2}))?\s*(?:لـ|ل|الى|إلى|to|-)\s*(\d{1,2})(?::(\d{2}))?/i.exec(normalised);
+  // Both ends are facts the reply states, so both are checked: «من ٩ الصبح لـ ٥» against a clinic
+  // open 12:00-20:00 is wrong at the opening hour as well as at the closing one (2026-12-18).
+  const range = new RegExp(
+    `(\\d{1,2})(?::(\\d{2}))?\\s*(?:${MERIDIEM_SOURCE})?\\s*(?:لـ|ل|الى|إلى|to|-)\\s*(\\d{1,2})(?::(\\d{2}))?\\s*(?:${MERIDIEM_SOURCE})?`,
+    "i",
+  ).exec(normalised);
   if (range) {
-    const from = Number(range[1]) * 60 + Number(range[2] ?? 0);
+    const startMarker = new RegExp(`\\d{1,2}(?::\\d{2})?\\s*(${MERIDIEM_SOURCE})`, "i").exec(range[0])?.[1] ?? "";
+    const tailMarker = new RegExp(`(?:لـ|ل|الى|إلى|to|-)\\s*\\d{1,2}(?::\\d{2})?\\s*(${MERIDIEM_SOURCE})`, "i").exec(range[0])?.[1] ?? "";
+    let from = Number(range[1]) * 60 + Number(range[2] ?? 0);
     let to = Number(range[3]) * 60 + Number(range[4] ?? 0);
+    if (isPmMarker(startMarker) && from < 12 * 60) from += 12 * 60;
+    if (isPmMarker(tailMarker) && to < 12 * 60) to += 12 * 60;
     if (to < from && to < 12 * 60) to += 12 * 60;
+    if (!found.some((entry) => entry.minutes === from)) found.push({ minutes: from, raw: `${range[1]} in a range` });
     if (!found.some((entry) => entry.minutes === to)) found.push({ minutes: to, raw: `${range[3]} in a range` });
   }
   return found;
@@ -290,6 +319,127 @@ function daysNamed(text: string): Array<{ key: string; label: string }> {
 }
 
 /**
+ * Closed-world claims (2026-12-18, parent and verifier).
+ *
+ * Adding shapes one at a time left the class open: «بنقبل تأمين مصر للتأمين» or «الكشف بياخد نص
+ * ساعة» are not badly shaped sentences, they are claims about a topic the clinic record says
+ * nothing about. So the rule is the closed world instead of the shape: a statement about services,
+ * prices, hours, insurance, payment, duration or waiting time must match a fact in this turn's
+ * block or tool results, and when it does not the reply is replaced.
+ *
+ * A question is not a claim: «هتدفع كاش ولا فيزا؟» asks, and asking is how the bot finds out.
+ */
+const QUESTION = /[؟?]|^\s*(?:هل|هو|هي|إزاي|ازاي|إمتى|امتى|فين|كام|ممكن|ينفع|تحب|تحبي|عايز|عايزة|عايزه|بتقبلوا|بتفتحوا|بتشتغلوا|do you|does|can i|is there|are you|what|when|where|how)/i;
+const INSURANCE_WORDS = /(?:تامين|التامين|insurance|بتغطي|تغطيه|تعاقد|تعاقدات)/i;
+const PAYMENT_WORDS = /(?:كاش|cash|فيزا|visa|ماستر|mastercard|انستاباي|instapay|فودافون\s*كاش|محفظه|wallet|تقسيط|installment|بطاقه|card)/i;
+const WAITING_WORDS = /(?:انتظار|استني|تستني|هتستني|بنستني|waiting|wait\b|الزحمه)/i;
+const DURATION_WORDS = /(?:بياخد|بتاخد|بيستغرق|بتستغرق|مده|نص\s*ساعه|دقايق|دقيقه|minutes?|takes?)/i;
+const FREE_WORDS = /(?:مجاني|مجانا|ببلاش|فري|free|خصم|discount|عرض\s*خاص)/i;
+const OPEN_WORDS = /(?:فاتحه|فاتحين|مفتوح|بنفتح|بيفتح|شغالين|بنشتغل|open)/i;
+const EVERY_DAY = /(?:كل\s*يوم|يوميا|every\s*day|daily)/i;
+const OFFER_VERB = /(?:بنعمل|بنعمله|بنعملك|بنقدم|بنوفر|we\s+offer|we\s+do|we\s+provide)/i;
+const DOCTOR_SCHEDULE = /(?:بتشتغل|بيشتغل|بيداوم|بتداوم|موجود|شيفت|shift|schedule|available|بيبدا|بتبدا)/i;
+/** Service nouns a clinic either records or does not: naming one is a claim about what it offers. */
+const SERVICE_NOUNS = /(?:تبييض|بليتشينج|whitening|تقويم|braces|زرع|implants?|خلع|حشو|filling|تنظيف|cleaning|عصب|root\s*canal|تركيب|فينير|veneers|زيركون|zirconia|هوليوود\s*سمايل)/i;
+
+export function closedWorldClaims(
+  reply: string,
+  clinic:
+    | {
+        services?: Array<{ name: string; price: string }>;
+        doctors?: Array<{ name: string }>;
+        hours?: Record<string, string | string[]>;
+        insurance?: string[] | null;
+        payment?: string[] | null;
+        waiting?: string | null;
+        durations?: Record<string, string> | null;
+      }
+    | undefined,
+  toolCalls: ToolCallRecord[],
+): string[] {
+  const claims: string[] = [];
+  const toolText = foldArabic(JSON.stringify(toolCalls ?? []));
+  const serviceNames = (clinic?.services ?? []).map((service) => foldArabic(service.name)).filter(Boolean);
+  const doctorNames = (clinic?.doctors ?? []).map((doctor) => foldArabic(doctor.name)).filter(Boolean);
+  const sentences = String(reply ?? "").split(/(?<=[.!؟?\n])\s+/).filter((sentence) => sentence.trim());
+
+  const offersService = (folded: string): boolean => {
+    if (!serviceNames.length) return false;
+    return serviceNames.some((name) =>
+      folded.includes(name) || name.split(/\s+/).some((word) => word.length > 2 && folded.includes(word)),
+    );
+  };
+  const dayOpen = (info: { key: string; label: string }): boolean => {
+    const value = clinic?.hours?.[info.label] ?? clinic?.hours?.[info.key];
+    const intervals = Array.isArray(value) ? value : value === undefined ? [] : [value];
+    return intervals.some((interval) => String(interval).trim() && String(interval) !== "closed");
+  };
+
+  for (const sentence of sentences) {
+    const folded = foldArabic(sentence);
+    if (QUESTION.test(sentence)) continue;
+    const days = daysNamed(sentence);
+
+    // An hour stated in a range is a claim about opening hours like any other.
+    if (INSURANCE_WORDS.test(folded) && !(clinic?.insurance ?? []).length) {
+      claims.push("insurance_not_recorded");
+      continue;
+    }
+    if (PAYMENT_WORDS.test(folded) && !(clinic?.payment ?? []).length) {
+      claims.push("payment_not_recorded");
+      continue;
+    }
+    if (WAITING_WORDS.test(folded) && !clinic?.waiting) {
+      claims.push("waiting_not_recorded");
+      continue;
+    }
+    if (DURATION_WORDS.test(folded) && !Object.keys(clinic?.durations ?? {}).length) {
+      claims.push("duration_not_recorded");
+      continue;
+    }
+    if (FREE_WORDS.test(folded)) {
+      claims.push("price_not_recorded:free");
+      continue;
+    }
+    if (DOCTOR_SCHEDULE.test(folded) && doctorNames.length) {
+      const named = doctorNames.find((name) => folded.includes(name) || folded.includes(name.split(/\s+/).pop() ?? ""));
+      if (named && !toolText.includes(named)) {
+        claims.push("doctor_schedule_not_recorded");
+        continue;
+      }
+    }
+    if (days.length && (OPEN_WORDS.test(folded) || CLOSED_WORDS.test(folded))) {
+      for (const day of days) {
+        const open = dayOpen(day);
+        if (OPEN_WORDS.test(folded) && !open) claims.push(`open_day:${day.key}`);
+        if (CLOSED_WORDS.test(folded) && open) claims.push(`closed_day:${day.key}`);
+      }
+      continue;
+    }
+    if (EVERY_DAY.test(folded) && OPEN_WORDS.test(folded) && clinic?.hours) {
+      const anyClosed = Object.keys(clinic.hours).some((day) => {
+        const value = clinic.hours?.[day];
+        const intervals = Array.isArray(value) ? value : value === undefined ? [] : [value];
+        return !intervals.some((interval) => String(interval).trim() && String(interval) !== "closed");
+      });
+      if (anyClosed) claims.push("open_day:every_day");
+      continue;
+    }
+    // A service the clinic offers must be one it recorded.
+    if (OFFER_VERB.test(folded) && !offersService(folded)) {
+      claims.push("service_not_recorded");
+      continue;
+    }
+    const noun = SERVICE_NOUNS.exec(folded)?.[0];
+    if (noun && !offersService(folded)) {
+      claims.push(`service_not_recorded:${noun}`);
+      continue;
+    }
+  }
+  return Array.from(new Set(claims));
+}
+
+/**
  * Nothing goes out that the clinic record or this turn's tool results do not carry.
  *
  * The clinic block is a source of truth too (2026-12-18, parent): a price the clinic recorded, a
@@ -309,6 +459,10 @@ export function enforceBackedFacts(
     doctors?: Array<{ name: string }>;
     hours?: Record<string, string | string[]>;
     address?: string;
+    insurance?: string[] | null;
+    payment?: string[] | null;
+    waiting?: string | null;
+    durations?: Record<string, string> | null;
   },
 ): { reply: string; stripped: string[]; replaced: boolean } {
   const allowedTimes = new Set<string>();
@@ -381,6 +535,9 @@ export function enforceBackedFacts(
   if (clinic?.address && clinic.address !== "not_recorded" && ADDRESS_CLAIM.test(foldArabic(reply))) {
     const needle = foldArabic(clinic.address).split(/[\s,،]+/).filter((word) => word.length > 2)[0] ?? "";
     if (needle && !foldArabic(reply).includes(needle)) stripped.push("address_claim");
+  }
+  for (const claim of closedWorldClaims(reply, clinic, toolCalls)) {
+    if (!stripped.includes(claim)) stripped.push(claim);
   }
   if (!stripped.length) return { reply, stripped: [], replaced: false };
   const safe = lang === "ar"

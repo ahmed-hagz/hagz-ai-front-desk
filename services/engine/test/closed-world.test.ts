@@ -1,0 +1,146 @@
+/**
+ * Closed-world claims (2026-12-18, parent: "a closed-world rule is what closes it").
+ *
+ * The class was never about sentence shapes. «بنقبل تأمين مصر للتأمين» and «الكشف بياخد نص ساعة»
+ * are ordinary sentences making claims about topics the clinic record says nothing about, so a
+ * statement about services, prices, hours, insurance, payment, duration or waiting time must match
+ * a fact in this turn's block or tool results. When it does not, the reply is replaced.
+ *
+ * A question is not a claim: «هتدفع كاش ولا فيزا؟» asks, and asking is how the bot finds out.
+ * Each case runs in its own process with its own database.
+ */
+import { test, before } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+const work = mkdtempSync(path.join(tmpdir(), "afd-cw-"));
+process.env.DB_PATH = path.join(work, "cw.db");
+
+import { enforceBackedFacts, timesInText, closedWorldClaims, type ToolCallRecord } from "../src/modelTurn.js";
+
+interface Block {
+  hours: Record<string, string[]>;
+  services: Array<{ name: string; price: string }>;
+  doctors: Array<{ name: string }>;
+}
+
+let clinic: Block;
+
+before(() => {
+  clinic = {
+    hours: {
+      "الجمعة": [],
+      "السبت": ["12:00-20:00"],
+      "الأحد": ["12:00-20:00"],
+      "الاثنين": ["12:00-20:00"],
+      "الثلاثاء": ["12:00-20:00"],
+      "الأربعاء": ["12:00-20:00"],
+      "الخميس": ["12:00-20:00"],
+    },
+    services: [{ name: "كشف", price: "300" }],
+    doctors: [{ name: "د. سارة" }],
+  };
+});
+
+function guarded(reply: string, calls: ToolCallRecord[] = []) {
+  return enforceBackedFacts(reply, calls, "ar", clinic as never);
+}
+
+test("a claim about insurance is not allowed when the record has none", () => {
+  const result = guarded("بنقبل تأمين مصر للتأمين.");
+  assert.equal(result.replaced, true);
+  assert.ok(result.stripped.includes("insurance_not_recorded"));
+});
+
+test("a claim about payment methods is not allowed when the record has none", () => {
+  const result = guarded("بندفع كاش بس.");
+  assert.equal(result.replaced, true);
+  assert.ok(result.stripped.includes("payment_not_recorded"));
+});
+
+test("a claim about waiting time is not allowed when the record has none", () => {
+  const result = guarded("الانتظار عشر دقايق بالكتير.");
+  assert.equal(result.replaced, true);
+  assert.ok(result.stripped.includes("waiting_not_recorded"));
+});
+
+test("a claim about how long the visit takes is not allowed when the record has none", () => {
+  const result = guarded("الكشف بياخد نص ساعة.");
+  assert.equal(result.replaced, true);
+  assert.ok(result.stripped.includes("duration_not_recorded"));
+});
+
+test("a free or discounted price is not allowed when no price says so", () => {
+  const result = guarded("الكشف مجاني للاطفال.");
+  assert.equal(result.replaced, true);
+  assert.ok(result.stripped.includes("price_not_recorded:free"));
+});
+
+test("a service the clinic does not record is not allowed, offered or named", () => {
+  const offered = guarded("بنعمل تبييض أسنان.");
+  assert.equal(offered.replaced, true);
+  assert.ok(offered.stripped.includes("service_not_recorded"));
+  const named = guarded("التبييض متاح.");
+  assert.equal(named.replaced, true);
+  assert.ok(named.stripped.some((item) => item.startsWith("service_not_recorded")));
+  const recorded = guarded("بنعمل كشف.");
+  assert.equal(recorded.replaced, false, recorded.reply);
+});
+
+test("saying the clinic is open on a day it is closed is caught", () => {
+  const result = guarded("العيادة فاتحة يوم الجمعة.");
+  assert.equal(result.replaced, true);
+  assert.ok(result.stripped.includes("open_day:fri"));
+  const honest = guarded("العيادة مقفولة يوم الجمعة.");
+  assert.equal(honest.replaced, false, honest.reply);
+});
+
+test("a doctor's schedule is not allowed when the record has none", () => {
+  const result = guarded("د. سارة بتشتغل كل يوم.");
+  assert.equal(result.replaced, true);
+  assert.ok(result.stripped.includes("doctor_schedule_not_recorded"));
+  const backed: ToolCallRecord[] = [
+    { name: "check_time", args: {}, result: { ok: true, status: "free", doctor: "د. سارة", time: "16:00" } },
+  ];
+  const allowed = guarded("د. سارة متاحة الساعة 4.", backed);
+  assert.equal(allowed.replaced, false, allowed.reply);
+});
+
+test("a question is not a claim: asking about payment or insurance is allowed", () => {
+  for (const question of ["هتدفع كاش ولا فيزا؟", "بتقبلوا تأمين؟", "الكشف بياخد قد إيه؟"]) {
+    const result = guarded(question);
+    assert.equal(result.replaced, false, `«${question}» was replaced`);
+  }
+});
+
+test("«تلاتة عصر» is a time, and a time a tool result backs survives", () => {
+  const mentions = timesInText("تلاتة عصر");
+  assert.deepEqual(mentions.map((mention) => mention.minutes), [15 * 60]);
+  const unbacked = guarded("الموعد تلاتة عصر.");
+  assert.equal(unbacked.replaced, true);
+  const backed: ToolCallRecord[] = [
+    { name: "check_time", args: {}, result: { ok: true, status: "free", time: "15:00" } },
+  ];
+  const allowed = guarded("الموعد تلاتة عصر.", backed);
+  assert.equal(allowed.replaced, false, allowed.reply);
+});
+
+test("both ends of a stated range are checked against the clinic's hours", () => {
+  const wrong = guarded("بنفتح من ٩ الصبح لـ ٥.");
+  assert.equal(wrong.replaced, true);
+  assert.ok(wrong.stripped.some((item) => item.includes("in a range")));
+  const right = guarded("بنفتح من ١٢ لـ ٨.");
+  assert.equal(right.replaced, false, right.reply);
+});
+
+test("a recorded price is still allowed through", () => {
+  const result = guarded("الكشف 300 جنيه.");
+  assert.equal(result.replaced, false, result.reply);
+});
+
+test("the claims it reports are the claims the block cannot back", () => {
+  assert.deepEqual(closedWorldClaims("بنقبل تأمين.", clinic as never, []), ["insurance_not_recorded"]);
+  assert.deepEqual(closedWorldClaims("هتدفع كاش؟", clinic as never, []), []);
+});
