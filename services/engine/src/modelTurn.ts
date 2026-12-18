@@ -370,6 +370,37 @@ const SERVICE_NOUNS = /(?:تبييض|بليتشينج|whitening|تقويم|brace
  */
 const NOW_WORDS = /(?:دلوقتي|دلوقت|الان|now|right\s*now)/i;
 
+/**
+ * A day said relative to today (2026-12-18, verifier): «العيادة مقفولة بكرة» is a closure claim with
+ * a day in it, and a patient who is told the clinic is shut tomorrow when it is open makes a wasted
+ * trip. Resolved against the turn's clock and checked like any other day; when it cannot be resolved
+ * the closure is not asserted at all.
+ */
+const RELATIVE_DAYS: Array<{ words: RegExp; offset: number }> = [
+  { words: /بعد\s*بكره|بعد\s*غد|day\s+after\s+tomorrow/i, offset: 2 },
+  { words: /بكره|بكره|غدا|tomorrow/i, offset: 1 },
+  { words: /النهارده|today/i, offset: 0 },
+];
+const CLOSURE_CLAIM = /(?:مقفول|مقفوله|مغلق|مغلقه|اجازه|closed|\boff\b|مش\s*(?:هنفتح|بنفتح|هيفتح|بيفتح)|هنقفل|بنقفل|مش\s*شغالين)/i;
+
+function dayKeyOf(now: string, offsetDays: number): { key: string; label: string } | null {
+  const parts = /^(\d{4})-(\d{2})-(\d{2})/.exec(now);
+  if (!parts) return null;
+  const date = new Date(Date.UTC(Number(parts[1]), Number(parts[2]) - 1, Number(parts[3]) + offsetDays));
+  const key = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"][date.getUTCDay()];
+  const label = Object.values(DAY_KEYS).find((info) => info.key === key)?.label ?? "";
+  return { key, label };
+}
+
+function dayIsOpen(clinic: { hours?: Record<string, string | string[]>; now?: string } | undefined, offsetDays: number): boolean | null {
+  if (!clinic?.now) return null;
+  const day = dayKeyOf(clinic.now, offsetDays);
+  if (!day) return null;
+  const value = clinic?.hours?.[day.label] ?? clinic?.hours?.[day.key];
+  const intervals = Array.isArray(value) ? value : value === undefined ? [] : [value];
+  return intervals.some((interval) => String(interval).trim() && String(interval) !== "closed");
+}
+
 function openAt(clinic: { hours?: Record<string, string | string[]>; now?: string } | undefined): boolean | null {
   const now = clinic?.now;
   if (!now) return null;
@@ -465,6 +496,14 @@ export function closedWorldClaims(
         claims.push("doctor_schedule_not_recorded");
         continue;
       }
+    }
+    const relative = RELATIVE_DAYS.find((entry) => entry.words.test(folded));
+    if (relative && (CLOSURE_CLAIM.test(folded) || OPEN_WORDS.test(folded))) {
+      const open = dayIsOpen(clinic, relative.offset);
+      if (open === null) claims.push("closure_unresolved");
+      else if (CLOSURE_CLAIM.test(folded) && open) claims.push(`closed_relative_day:+${relative.offset}`);
+      else if (OPEN_WORDS.test(folded) && !CLOSURE_CLAIM.test(folded) && !open) claims.push(`open_relative_day:+${relative.offset}`);
+      continue;
     }
     if (NOW_WORDS.test(folded) && (OPEN_WORDS.test(folded) || CLOSED_WORDS.test(folded))) {
       const open = openAt(clinic);

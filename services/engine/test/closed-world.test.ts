@@ -211,3 +211,29 @@ test("a true denial that the clinic has such a doctor is not replaced", () => {
   // And a leave claim about a real doctor still bites.
   assert.equal(guarded("د. سارة في أجازة الأسبوع ده.").replaced, true);
 });
+
+test("a closure claim about tomorrow is checked against tomorrow's hours", () => {
+  // The fixture is closed Friday and open Saturday; 2026-12-18 is a Friday.
+  const friday = { ...clinic, now: "2026-12-18T13:00" };
+  const wrong = enforceBackedFacts("العيادة مقفولة بكرة.", [], "ar", friday as never);
+  assert.equal(wrong.replaced, true);
+  assert.ok(wrong.stripped.includes("closed_relative_day:+1"));
+
+  const negated = enforceBackedFacts("مش هنفتح بكرة خالص.", [], "ar", friday as never);
+  assert.equal(negated.replaced, true);
+  assert.ok(negated.stripped.includes("closed_relative_day:+1"));
+
+  // Saying the clinic is open tomorrow is true, and saying it is shut today is true.
+  assert.equal(enforceBackedFacts("العيادة فاتحة بكرة.", [], "ar", friday as never).replaced, false);
+  assert.equal(enforceBackedFacts("العيادة مقفولة النهارده.", [], "ar", friday as never).replaced, false);
+
+  // The inverse of today: open today, when today is shut.
+  const openToday = enforceBackedFacts("العيادة فاتحة النهارده.", [], "ar", friday as never);
+  assert.equal(openToday.replaced, true);
+  assert.ok(openToday.stripped.includes("open_relative_day:+0"));
+
+  // No clock to resolve it with: the closure is not asserted at all.
+  const noClock = enforceBackedFacts("العيادة مقفولة بكرة.", [], "ar", clinic as never);
+  assert.equal(noClock.replaced, true);
+  assert.ok(noClock.stripped.includes("closure_unresolved"));
+});
