@@ -18,7 +18,10 @@ import path from "node:path";
 const work = mkdtempSync(path.join(tmpdir(), "afd-cw-"));
 process.env.DB_PATH = path.join(work, "cw.db");
 
-import { enforceBackedFacts, timesInText, closedWorldClaims, type ToolCallRecord } from "../src/modelTurn.js";
+import { enforceBackedFacts, timesInText, closedWorldClaims, DOCTOR_DENIAL, type ToolCallRecord } from "../src/modelTurn.js";
+import { createClinic } from "../src/db/clinic.js";
+import type { Clinic } from "../src/db/clinic.js";
+import { clinicProfile } from "../src/modelTools.js";
 
 interface Block {
   hours: Record<string, string[]>;
@@ -251,4 +254,72 @@ test("a closure claim about tomorrow is checked against tomorrow's hours", () =>
   const noClock = enforceBackedFacts("العيادة مقفولة بكرة.", [], "ar", clinic as never);
   assert.equal(noClock.replaced, true);
   assert.ok(noClock.stripped.includes("closure_unresolved"));
+});
+
+test("a doctor's weekly day off is a fact the block carries, so a true claim passes", () => {
+  // Dr Al-Nour takes Wednesday off in the record.
+  const roster = { ...clinic, doctors: [{ name: "د. النور", days_off: ["الأربعاء"] }] };
+  const at = (reply: string, lang: "ar" | "en" = "ar") => enforceBackedFacts(reply, [], lang, roster as never);
+
+  // True: she does not work Wednesday.
+  const trueAway = at("د. النور مش بتشتغل يوم الأربع.");
+  assert.equal(trueAway.replaced, false, trueAway.reply);
+  const trueAwayAlt = at("د. النور مش موجودة يوم الأربع.");
+  assert.equal(trueAwayAlt.replaced, false, trueAwayAlt.reply);
+
+  // False: she does work Wednesday.
+  const falsePresent = at("د. النور بتشتغل يوم الأربع.");
+  assert.equal(falsePresent.replaced, true);
+  assert.ok(falsePresent.stripped.includes("doctor_day_off:wed"));
+
+  // False the other way: she does not work Saturday, which is not her day off.
+  const falseAway = at("د. النور مش بتشتغل يوم السبت.");
+  assert.equal(falseAway.replaced, true);
+  assert.ok(falseAway.stripped.includes("doctor_leave_not_recorded"));
+
+  // True: she works Saturday.
+  assert.equal(at("د. النور بتشتغل يوم السبت.").replaced, false);
+});
+
+test("a denial naming two doctors is judged on every name, not the first", () => {
+  const twoDoctors = { ...clinic, doctors: [{ name: "د. النور" }, { name: "د. منى" }] };
+  const at = (reply: string) => enforceBackedFacts(reply, [], "ar", twoDoctors as never);
+  // Neither is on the roster: true, allowed.
+  assert.equal(at("مفيش دكتورة اسمها سلمى ولا دكتورة اسمها هدى عندنا.").replaced, false);
+  // The second name is on the roster even though the first is not, and the second is said bare
+  // («ولا منى»), which is the ordinary shape: false, replaced.
+  const second = at("مفيش دكتورة اسمها سلمى ولا منى عندنا.");
+  assert.equal(second.replaced, true);
+  assert.ok(second.stripped.some((item) => item.startsWith("doctor_denial_false")));
+});
+
+test("the denial pattern covers the contraction and the written-out form, in both languages", () => {
+  // A direct test of the pattern: end to end the written-out form changes nothing yet, because the
+  // doctor guard only recognises «د.»/«دكتور»/«Dr.» and not a bare English «Doctor», so this is the
+  // falsifiable part of the claim and the limit is recorded in STATE.
+  for (const denial of [
+    "We don't have a doctor called Sara.",
+    "We do not have a doctor called Sara.",
+    "We have no doctor called Sara.",
+    "There is no doctor named Sara here.",
+    "مفيش دكتورة اسمها سارة عندنا.",
+  ]) {
+    assert.equal(DOCTOR_DENIAL.test(denial), true, `«${denial}» is not read as a denial`);
+  }
+  assert.equal(DOCTOR_DENIAL.test("We do have a doctor called Sara."), false);
+});
+
+test("the fact block carries a doctor's day off, in Arabic day names", () => {
+  const record = createClinic({
+    name: "عيادة اليوم",
+    address: "x",
+    phone: "1",
+    working_hours: { sun: [["09:00", "21:00"]] },
+    slot_minutes: 30,
+    tz: "Africa/Cairo",
+    doctors: [{ name: "د. النور", specialty: "أسنان", days_off: ["wed"] }],
+  } as never) as Clinic;
+  const profile = clinicProfile(record);
+  const doctor = profile.doctors.find((entry) => entry.name === "د. النور");
+  assert.deepEqual(doctor?.days_off, ["الأربعاء"]);
 });

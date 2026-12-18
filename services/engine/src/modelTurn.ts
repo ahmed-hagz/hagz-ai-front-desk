@@ -145,7 +145,7 @@ const HOURS_WORDS = /(?:فاتحة|فاتحين|مقفولة|مقفول|مغلق
 const CLOSED_WORDS = /(?:مقفول|مقفولة|مغلق|مغلقة|إجازة|اجازة|closed|off)/i;
 const ADDRESS_CLAIM = /(?:العيادة\s+في|العياده\s+في|عنواننا|مكاننا|the clinic is in|we are (?:in|at)|our address is)/i;
 /** «we have no doctor by that name»: a denial of existence, not a claim about her. */
-const DOCTOR_DENIAL = /(?:مفيش|مافيش|مش\s*عندنا|لا\s*يوجد|there\s+is\s+no|we\s+(?:don'?t|do\s+not)\s+have|we\s+have\s+no|no\s+(?:doctor|dentist))/i;
+export const DOCTOR_DENIAL = /(?:مفيش|مافيش|مش\s*عندنا|لا\s*يوجد|there\s+is\s+no|we\s+(?:don'?t|do\s+not)\s+have|we\s+have\s+no|no\s+(?:doctor|dentist))/i;
 /** The name a denial is about: «اسمها سارة», «called Sara». */
 const DENIED_NAME = /(?:اسمها|اسمه|باسم|called|named)\s+([\u0600-\u06FFA-Za-z]{2,20})/i;
 // «د.» and «دكتور» as a title, never a bare «د» inside a word.
@@ -303,6 +303,8 @@ const DAY_KEYS: Record<string, { key: string; label: string }> = {
   الثلاثاء: { key: "tue", label: "الثلاثاء" },
   التلاتاء: { key: "tue", label: "الثلاثاء" },
   الاربعاء: { key: "wed", label: "الأربعاء" },
+  الاربع: { key: "wed", label: "الأربعاء" },
+  التلات: { key: "tue", label: "الثلاثاء" },
   الخميس: { key: "thu", label: "الخميس" },
   الجمعه: { key: "fri", label: "الجمعة" },
   السبت: { key: "sat", label: "السبت" },
@@ -360,7 +362,7 @@ const EVERY_DAY = /(?:كل\s*يوم|يوميا|every\s*day|daily)/i;
 const OFFER_VERB = /(?:بنعمل|بنعمله|بنعملك|بنقدم|بنوفر|we\s+offer|we\s+provide)/i;
 const DOCTOR_SCHEDULE = /(?:بتشتغل|بيشتغل|بيداوم|بتداوم|موجود|شيفت|shift|schedule|available|بيبدا|بتبدا)/i;
 /** Leave, in the words a patient or the model uses for it (2026-12-18, verifier). */
-const LEAVE_WORDS = /(?:اجازه|leave|مسافر|مش\s*موجود|مش\s*متاح|عطله|\boff\b)/i;
+const LEAVE_WORDS = /(?:اجازه|leave|مسافر|مش\s*موجود|مش\s*متاح|عطله|\boff\b|مش\s*(?:بتشتغل|بيشتغل|بيداوم|بتداوم|شغال|شغاله)|doesn'?t\s+work|does\s+not\s+work|not\s+working)/i;
 /** Service nouns a clinic either records or does not: naming one is a claim about what it offers. */
 const SERVICE_NOUNS = /(?:تبييض|بليتشينج|whitening|تقويم|braces|زرع|implants?|خلع|حشو|filling|تنظيف|cleaning|عصب|root\s*canal|تركيب|فينير|veneers|زيركون|zirconia|هوليوود\s*سمايل)/i;
 
@@ -428,7 +430,7 @@ export function closedWorldClaims(
   clinic:
     | {
         services?: Array<{ name: string; price: string }>;
-        doctors?: Array<{ name: string }>;
+        doctors?: Array<{ name: string; days_off?: string[] }>;
         hours?: Record<string, string | string[]>;
         insurance?: string[] | null;
         payment?: string[] | null;
@@ -483,20 +485,30 @@ export function closedWorldClaims(
       claims.push("price_not_recorded:free");
       continue;
     }
-    // A doctor's leave is not in the record either: nothing stores it, so a statement about it is
-    // a claim the block cannot back (2026-12-18, verifier: «د. النور في أجازة الأسبوع ده»).
-    if (LEAVE_WORDS.test(folded) && doctorNames.length) {
-      const away = doctorNames.find((name) => folded.includes(name) || folded.includes(name.split(/\s+/).pop() ?? ""));
-      if (away && !toolText.includes(away)) {
-        claims.push("doctor_leave_not_recorded");
-        continue;
-      }
-    }
-    if (DOCTOR_SCHEDULE.test(folded) && doctorNames.length) {
-      const named = doctorNames.find((name) => folded.includes(name) || folded.includes(name.split(/\s+/).pop() ?? ""));
-      if (named && !toolText.includes(named)) {
-        claims.push("doctor_schedule_not_recorded");
-        continue;
+    // A doctor's weekly day off is in the record, so a claim about one is judged against it
+    // (2026-12-18, parent): the true «مش بتشتغل يوم الأربع» passes and the false one is replaced.
+    // Leave that is not a weekly day off is still unrecorded, and a schedule claim with no day and
+    // no tool result is still unrecorded.
+    if ((LEAVE_WORDS.test(folded) || DOCTOR_SCHEDULE.test(folded)) && doctorNames.length) {
+      const away = LEAVE_WORDS.test(folded);
+      const doctor = (clinic?.doctors ?? []).find((entry) => {
+        const name = foldArabic(entry.name);
+        const first = name.split(/\s+/).pop() ?? "";
+        return folded.includes(name) || (first.length > 2 && folded.includes(first));
+      });
+      if (doctor) {
+        const daysOff = (doctor.days_off ?? []).map((label) => foldArabic(label));
+        const namedDays = daysNamed(sentence);
+        if (namedDays.length) {
+          const onDaysOff = namedDays.filter((day) => daysOff.includes(foldArabic(day.label)));
+          if (away && !onDaysOff.length) claims.push("doctor_leave_not_recorded");
+          else if (!away && onDaysOff.length) claims.push(`doctor_day_off:${onDaysOff[0].key}`);
+          continue;
+        }
+        if (!toolText.includes(foldArabic(doctor.name))) {
+          claims.push(away ? "doctor_leave_not_recorded" : "doctor_schedule_not_recorded");
+          continue;
+        }
       }
     }
     const relative = RELATIVE_DAYS.find((entry) => entry.words.test(folded));
@@ -562,7 +574,7 @@ export function enforceBackedFacts(
   lang: "ar" | "en",
   clinic?: {
     services?: Array<{ name: string; price: string }>;
-    doctors?: Array<{ name: string }>;
+    doctors?: Array<{ name: string; days_off?: string[] }>;
     hours?: Record<string, string | string[]>;
     address?: string;
     insurance?: string[] | null;
@@ -637,12 +649,13 @@ export function enforceBackedFacts(
       // A denial is skipped only when it is true. At a clinic that does have that doctor, saying it
       // has none is the clinic denying its own staff, which is the worse direction (2026-12-18).
       if (DOCTOR_DENIAL.test(foldArabic(sentence))) {
-        const candidates = [
-          ...Array.from(sentence.matchAll(new RegExp(DENIED_NAME.source, "gi")), (match) => match[1]),
-          ...Array.from(toAsciiDigits(sentence).matchAll(DOCTOR_MENTION), (match) => match[1]),
-        ];
-        const falseDenial = candidates.find((candidate) => onRoster(candidate));
-        if (falseDenial) stripped.push(`doctor_denial_false:${falseDenial.trim()}`);
+        // Every name in the denial, not the first one: a patient asking about two doctors is the
+        // ordinary shape, and a denial that names one doctor on the roster is false (2026-12-18).
+        const foldedSentence = foldArabic(sentence);
+        const onRosterNames = knownWords.filter((word) => word && foldedSentence.includes(word));
+        const denied = Array.from(sentence.matchAll(new RegExp(DENIED_NAME.source, "gi")), (match) => match[1]);
+        const falseDenial = onRosterNames[0] ?? denied.find((candidate) => onRoster(candidate));
+        if (falseDenial) stripped.push(`doctor_denial_false:${String(falseDenial).trim()}`);
         continue;
       }
       for (const match of toAsciiDigits(sentence).matchAll(DOCTOR_MENTION)) {

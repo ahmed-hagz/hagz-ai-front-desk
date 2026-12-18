@@ -115,7 +115,7 @@ export interface ClinicProfile {
   phone: string;
   hours: Record<string, string | string[]>;
   holidays: Array<{ date: string; to: string | null; reason: string | null }>;
-  doctors: Array<{ name: string; specialty: string }>;
+  doctors: Array<{ name: string; specialty: string; days_off: string[] }>;
   services: Array<{ name: string; price: string; currency: string }>;
 }
 
@@ -143,9 +143,16 @@ export function clinicProfile(clinic: Clinic): ClinicProfile {
     }
     hours[DAY_NAMES_AR[key]] = intervals.map(([open, close]) => `${open}-${close}`);
   }
+  // A doctor's weekly day off is part of the record (2026-12-18, parent): without it the model was
+  // told nothing, so a true "she does not work Wednesdays" was blocked as unsupported - a true
+  // statement withheld is worse than the hole that rule was closing.
   const doctors = (clinic.doctors ?? [])
     .filter((d) => d?.name?.trim())
-    .map((d) => ({ name: d.name.trim(), specialty: (d.specialty ?? "").trim() || NOT_RECORDED }));
+    .map((d) => ({
+      name: d.name.trim(),
+      specialty: (d.specialty ?? "").trim() || NOT_RECORDED,
+      days_off: (d.days_off ?? []).map((key) => DAY_NAMES_AR[String(key)] ?? String(key)),
+    }));
   // A service is priced only where the clinic recorded a price for it. The price list is the record;
   // a service row with no price is `not_recorded`, never zero and never a guess.
   const priced = new Map<string, { price: number; currency: string }>();
