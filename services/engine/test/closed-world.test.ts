@@ -323,3 +323,35 @@ test("the fact block carries a doctor's day off, in Arabic day names", () => {
   const doctor = profile.doctors.find((entry) => entry.name === "د. النور");
   assert.deepEqual(doctor?.days_off, ["الأربعاء"]);
 });
+
+test("an admission that the record is empty is allowed, in every shape the verifier named", () => {
+  // A service the clinic lists but never priced.
+  const withUnpriced = { ...clinic, services: [{ name: "كشف", price: "300" }, { name: "تنظيف", price: "not_recorded" }] };
+  const at = (reply: string) => enforceBackedFacts(reply, [], "ar", withUnpriced as never);
+
+  const admissions = [
+    "سعر التنظيف مش مسجل عندنا.",
+    "الكشف 300 جنيه، وسعر التنظيف مش مسجل عندنا.",
+    "مفيش معلومات عن التأمين عندنا، بسأل الفريق وأرد عليك.",
+    "طريقة الدفع مش مسجلة عندنا، هسأل الفريق.",
+    "مش مسجل عندنا وقت الانتظار، هتأكد من الفريق.",
+    "مش مسجل عندنا الكشف بياخد قد إيه، هسأل الفريق.",
+  ];
+  for (const reply of admissions) {
+    const result = at(reply);
+    assert.equal(result.replaced, false, `«${reply}» was replaced: ${JSON.stringify(result.stripped)}`);
+  }
+
+  // The same topics asserted as facts are still caught.
+  assert.equal(at("بنقبل تأمين مصر للتأمين.").replaced, true);
+  assert.equal(at("بندفع كاش بس.").replaced, true);
+  assert.equal(at("الانتظار عشر دقايق بالكتير.").replaced, true);
+  assert.equal(at("الكشف بياخد نص ساعة.").replaced, true);
+});
+
+test("«الفريق» is not a free price", () => {
+  // «فري» matched inside «الفريق», which stripped every sentence that said it was asking the team.
+  const result = guarded("هسأل الفريق وأرد عليك.");
+  assert.equal(result.replaced, false, result.reply);
+  assert.equal(result.stripped.includes("price_not_recorded:free"), false);
+});

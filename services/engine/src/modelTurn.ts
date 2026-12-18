@@ -351,12 +351,21 @@ export function sentencesOf(text: string): string[] {
  *
  * A question is not a claim: «هتدفع كاش ولا فيزا؟» asks, and asking is how the bot finds out.
  */
+/**
+ * An admission that the record is empty is not a claim the record can back (2026-12-18, verifier):
+ * the sentence the whole design exists to allow is «مفيش معلومات عن التأمين، بسأل الفريق». Stripping
+ * it left the patient reading the not-sure line as the bot not understanding the question.
+ */
+const ADMISSION = /(?:مش\s*مسجل|مش\s*متسجل|غير\s*مسجل|مفيش\s*معلومات|مفيش\s*معلومه|مفيش\s*بيانات|مش\s*عندنا\s*معلومات|مش\s*عارف|مش\s*متاكد|هسال\s*(?:الفريق|فريق|العياده|الاداره)|بسال\s*(?:الفريق|فريق)|هستفسر|not\s+recorded|no\s+information|don'?t\s+have\s+(?:that|this)\s+information|i\s+don'?t\s+know|i'?ll\s+(?:check|ask)|(?:check|ask)\w*\s+with\s+the\s+team)/i;
+
 const QUESTION = /[؟?]|^\s*(?:هل|هو|هي|إزاي|ازاي|إمتى|امتى|فين|كام|ممكن|ينفع|تحب|تحبي|عايز|عايزة|عايزه|بتقبلوا|بتفتحوا|بتشتغلوا|do you|does|can i|is there|are you|what|when|where|how)/i;
 const INSURANCE_WORDS = /(?:تامين|التامين|insurance|بتغطي|تغطيه|تعاقد|تعاقدات)/i;
-const PAYMENT_WORDS = /(?:كاش|cash|فيزا|visa|ماستر|mastercard|انستاباي|instapay|فودافون\s*كاش|محفظه|wallet|تقسيط|installment|بطاقه|card)/i;
+const PAYMENT_WORDS = /(?:كاش|cash|فيزا|visa|ماستر|mastercard|انستاباي|instapay|فودافون\s*كاش|محفظه|wallet|تقسيط|installment|بطاقه|card|الدفع|payment|\bpay\b)/i;
 const WAITING_WORDS = /(?:انتظار|استني|تستني|هتستني|بنستني|waiting|wait\b|الزحمه)/i;
 const DURATION_WORDS = /(?:بياخد|بتاخد|بيستغرق|بتستغرق|مده|نص\s*ساعه|دقايق|دقيقه|minutes?|takes?)/i;
-const FREE_WORDS = /(?:مجاني|مجانا|ببلاش|فري|free|خصم|discount|عرض\s*خاص)/i;
+// «فري» needed a word boundary: it was matching inside «الفريق», so every escalation that mentioned
+// the team read as a claim that something was free (2026-12-18, verifier).
+const FREE_WORDS = /(?:مجاني|مجانا|ببلاش|(?<![\u0600-\u06FF])فري(?![\u0600-\u06FF])|\bfree\b|خصم|discount|عرض\s*خاص)/i;
 const OPEN_WORDS = /(?:فاتحه|فاتحين|مفتوح|بنفتح|بيفتح|شغالين|بنشتغل|open)/i;
 const EVERY_DAY = /(?:كل\s*يوم|يوميا|every\s*day|daily)/i;
 const OFFER_VERB = /(?:بنعمل|بنعمله|بنعملك|بنقدم|بنوفر|we\s+offer|we\s+provide)/i;
@@ -465,19 +474,20 @@ export function closedWorldClaims(
     const days = daysNamed(sentence);
 
     // An hour stated in a range is a claim about opening hours like any other.
-    if (INSURANCE_WORDS.test(folded) && !(clinic?.insurance ?? []).length) {
+    const admits = ADMISSION.test(folded);
+    if (INSURANCE_WORDS.test(folded) && !(clinic?.insurance ?? []).length && !admits) {
       claims.push("insurance_not_recorded");
       continue;
     }
-    if (PAYMENT_WORDS.test(folded) && !(clinic?.payment ?? []).length) {
+    if (PAYMENT_WORDS.test(folded) && !(clinic?.payment ?? []).length && !admits) {
       claims.push("payment_not_recorded");
       continue;
     }
-    if (WAITING_WORDS.test(folded) && !clinic?.waiting) {
+    if (WAITING_WORDS.test(folded) && !clinic?.waiting && !admits) {
       claims.push("waiting_not_recorded");
       continue;
     }
-    if (DURATION_WORDS.test(folded) && !Object.keys(clinic?.durations ?? {}).length) {
+    if (DURATION_WORDS.test(folded) && !Object.keys(clinic?.durations ?? {}).length && !admits) {
       claims.push("duration_not_recorded");
       continue;
     }
