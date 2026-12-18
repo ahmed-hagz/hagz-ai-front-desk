@@ -16,8 +16,9 @@ const work = mkdtempSync(path.join(tmpdir(), "afd-tools-"));
 process.env.DB_PATH = path.join(work, "tools.db");
 
 import { getDbInstance } from "../src/db.js";
-import { upsertClinic, type Clinic } from "../src/db/clinic.js";
+import { createClinic, upsertClinic, type Clinic } from "../src/db/clinic.js";
 import { createAppointment, getActiveAppointmentByPhone } from "../src/db/appointment.js";
+import { listNotifications } from "../src/db/notification.js";
 import { setEngineNow } from "@ai-front-desk/contracts";
 import {
   checkAvailability,
@@ -50,7 +51,7 @@ before(() => {
     services: [{ name: "كشف عام", price: 250 }, { name: "أشعة", price: null }],
     price_list: [{ service: "كشف عام", price: 250, currency: "EGP" }],
   } as never) as Clinic;
-  ctx = { clinicId: clinic.id, phone };
+  ctx = { clinicId: clinic.id, phone, turnId: "turn-1" };
 });
 
 after(() => rmSync(work, { recursive: true, force: true }));
@@ -71,7 +72,7 @@ test("the profile marks an empty field as not recorded instead of leaving it out
 });
 
 test("the profile says not_recorded when the clinic never filled the field", () => {
-  const bare = upsertClinic({
+  const bare = createClinic({
     name: "عيادة فاضية",
     address: "",
     phone: "",
@@ -108,7 +109,7 @@ test("check_time refuses with a reason and the nearest free times", () => {
 
   // A day already gone, and a day past the booking horizon.
   assert.equal(checkTime(clinic, "2026-12-14", "10:00").status, "past");
-  const horizon = upsertClinic({
+  const horizon = createClinic({
     name: "عيادة أفق",
     address: "x",
     phone: "1",
@@ -121,7 +122,7 @@ test("check_time refuses with a reason and the nearest free times", () => {
 });
 
 test("check_time says closed_day on a day the clinic is shut", () => {
-  const closed = upsertClinic({
+  const closed = createClinic({
     name: "عيادة مقفولة",
     address: "x",
     phone: "1",
@@ -175,7 +176,7 @@ test("book_appointment writes the row and returns its id", () => {
 });
 
 test("a second booking of the same slot is refused, and no second row exists", () => {
-  const again = runClinicTool("book_appointment", { day: "2026-12-15", time: "12:00", name: "أحمد" }, { clinicId: clinic.id, phone: "201001620002" }) as {
+  const again = runClinicTool("book_appointment", { day: "2026-12-15", time: "12:00", name: "أحمد" }, { clinicId: clinic.id, phone: "201001620002", turnId: "turn-2" }) as {
     ok: boolean;
     reason?: string;
   };
@@ -185,7 +186,7 @@ test("a second booking of the same slot is refused, and no second row exists", (
 });
 
 test("a booking with no name is refused rather than written as a blank patient", () => {
-  const result = runClinicTool("book_appointment", { day: "2026-12-15", time: "13:00", name: "   " }, { clinicId: clinic.id, phone: "201001620003" }) as {
+  const result = runClinicTool("book_appointment", { day: "2026-12-15", time: "13:00", name: "   " }, { clinicId: clinic.id, phone: "201001620003", turnId: "turn-3" }) as {
     ok: boolean;
     reason?: string;
   };
@@ -269,4 +270,123 @@ test("the schemas the model is given name every tool and describe the two differ
   for (const reason of ["closed_day", "outside_hours", "off_grid", "taken", "past", "beyond_horizon"]) {
     assert.match(check.function.description, new RegExp(reason));
   }
+});
+
+test("a doctor the clinic does not have is refused, and no row is written naming them", () => {
+  const stranger = "د. مجهول";
+  const check = checkTime(clinic, "2026-12-16", "10:00", stranger, undefined, "turn-x");
+  assert.equal(check.ok, false);
+  assert.equal(check.status, "unknown_doctor");
+  assert.equal(check.doctor, null, "the raw doctor string never comes back in a result");
+
+  const booked = runClinicTool(
+    "book_appointment",
+    { day: "2026-12-16", time: "10:00", name: "هدى", doctor: stranger },
+    { clinicId: clinic.id, phone: "201001620010", turnId: "turn-x" },
+  ) as { ok: boolean; reason?: string };
+  assert.equal(booked.ok, false);
+  assert.equal(booked.reason, "unknown_doctor");
+  assert.equal(getActiveAppointmentByPhone("201001620010", clinic.id), null);
+  const named = getDbInstance().prepare("SELECT COUNT(*) AS n FROM appointment WHERE doctor_name = ?").get(stranger) as { n: number };
+  assert.equal(named.n, 0, "no appointment anywhere names a doctor who does not exist");
+});
+
+test("two bookings of the same slot in one turn: exactly one wins", async () => {
+  const [first, second] = await Promise.all([
+    Promise.resolve().then(() =>
+      runClinicTool("book_appointment", { day: "2026-12-17", time: "10:00", name: "أ" }, { clinicId: clinic.id, phone: "201001620021", turnId: "t-a" }),
+    ),
+    Promise.resolve().then(() =>
+      runClinicTool("book_appointment", { day: "2026-12-17", time: "10:00", name: "ب" }, { clinicId: clinic.id, phone: "201001620022", turnId: "t-b" }),
+    ),
+  ]);
+  const wins = [first, second].filter((result) => (result as { ok: boolean }).ok).length;
+  assert.equal(wins, 1, "one slot, one booking, whoever asked second is refused");
+  const rows = getDbInstance()
+    .prepare("SELECT COUNT(*) AS n FROM appointment WHERE start_at = ? AND status = 'confirmed'")
+    .get("2026-12-17T10:00:00") as { n: number };
+  assert.equal(rows.n, 1);
+});
+
+test("two cancels of the same appointment: exactly one confirms", () => {
+  const booked = runClinicTool("book_appointment", { day: "2026-12-17", time: "12:00", name: "س" }, { clinicId: clinic.id, phone: "201001620030", turnId: "t-c" }) as { ok: boolean; appointment_id?: string };
+  assert.equal(booked.ok, true);
+  const id = booked.appointment_id!;
+  const first = runClinicTool("cancel_appointment", { appointment_id: id }, { clinicId: clinic.id, phone: "201001620030", turnId: "t-d" }) as { ok: boolean };
+  const second = runClinicTool("cancel_appointment", { appointment_id: id }, { clinicId: clinic.id, phone: "201001620030", turnId: "t-e" }) as { ok: boolean };
+  assert.equal(first.ok, true);
+  assert.equal(second.ok, false, "the second cancel is not confirmed");
+});
+
+test("beyond_horizon says there is nowhere to send the patient, instead of an empty list", () => {
+  const short = createClinic({
+    name: "عيادة أفق قصير",
+    address: "x",
+    phone: "1",
+    working_hours: { tue: [["09:00", "21:00"]], wed: [["09:00", "21:00"]] },
+    slot_minutes: 30,
+    tz: "Africa/Cairo",
+    booking_horizon_days: 1,
+  } as never) as Clinic;
+  const result = checkTime(short, "2026-12-30", "10:00");
+  assert.equal(result.ok, false);
+  assert.equal(result.status, "beyond_horizon");
+  assert.equal(result.has_nearest, false);
+  assert.equal(result.nearest.length, 0);
+  assert.match(String(result.nearest_note), /horizon/);
+  // And a search inside the horizon still finds the real slots.
+  const inside = checkTime(short, "2026-12-16", "10:00");
+  assert.equal(inside.ok, true);
+});
+
+test("a price of zero is not a free service", () => {
+  const zero = createClinic({
+    name: "عيادة صفر",
+    address: "x",
+    phone: "1",
+    working_hours: { tue: [["09:00", "21:00"]] },
+    slot_minutes: 30,
+    tz: "Africa/Cairo",
+    services: [{ name: "متابعة", price: 0 }],
+    price_list: [{ service: "متابعة", price: 0, currency: "EGP" }],
+  } as never) as Clinic;
+  const profile = clinicProfile(zero);
+  const follow = profile.services.find((service) => service.name === "متابعة");
+  assert.equal(follow?.price, "not_recorded");
+});
+
+test("every tool result carries the turn it belongs to", () => {
+  const booked = runClinicTool("book_appointment", { day: "2026-12-17", time: "13:00", name: "ن" }, { clinicId: clinic.id, phone: "201001620040", turnId: "turn-abc" }) as { turn_id?: string };
+  assert.equal(booked.turn_id, "turn-abc");
+  const checked = checkTime(clinic, "2026-12-17", "14:00", null, undefined, "turn-abc") as { turn_id?: string };
+  assert.equal(checked.turn_id, "turn-abc");
+  const escalated = runClinicTool("escalate_to_staff", { reason: "not_recorded", what_the_patient_asked: "سؤال" }, { clinicId: clinic.id, phone: "201001620040", turnId: "turn-abc" }) as { turn_id?: string };
+  assert.equal(escalated.turn_id, "turn-abc");
+});
+
+test("an escalation reaches the clinic team and is not written twice in one turn", () => {
+  const fresh = createClinic({
+    name: "عيادة تنبيهات",
+    address: "x",
+    phone: "1",
+    working_hours: { tue: [["09:00", "21:00"]] },
+    slot_minutes: 30,
+    tz: "Africa/Cairo",
+  } as never) as Clinic;
+  const local = { clinicId: fresh.id, phone: "201001620050", turnId: "turn-esc" };
+  const first = runClinicTool("escalate_to_staff", { reason: "not_recorded", what_the_patient_asked: "فيه واي فاي؟" }, local) as {
+    notification_id: number | null;
+    deduped: boolean;
+  };
+  const second = runClinicTool("escalate_to_staff", { reason: "not_recorded", what_the_patient_asked: "فيه واي فاي؟" }, local) as {
+    notification_id: number | null;
+    deduped: boolean;
+  };
+  assert.equal(first.deduped, false);
+  assert.equal(second.deduped, true);
+  assert.equal(second.notification_id, first.notification_id);
+  // The row is on the surface the clinic team actually reads.
+  const queue = listNotifications(fresh.id);
+  assert.equal(queue.length, 1);
+  assert.equal(queue[0].message, "فيه واي فاي؟");
 });

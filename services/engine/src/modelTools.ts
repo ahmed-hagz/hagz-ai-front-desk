@@ -34,17 +34,24 @@ import {
   rescheduleAppointmentById,
 } from "./db/appointment.js";
 import { createNotification } from "./db/notification.js";
-import { getDbInstance } from "./db.js";
+import { getDbInstance, withImmediateTransaction } from "./db.js";
 
 /** What a tool call needs to know about the turn. */
 export interface ToolContext {
   clinicId: number;
   /** The patient's phone, in the form the appointment table stores. */
   phone: string;
+  /**
+   * Identifies the turn these results belong to (2026-12-18, verifier). Without it a later turn
+   * cannot tell this turn's tool result from the last one's, and "a booking claim is allowed only
+   * when this turn's tool result carries an id" cannot be enforced.
+   */
+  turnId: string;
 }
 
 /** Why a requested time cannot be booked. Each one is a different sentence to the patient. */
 export type TimeRefusal =
+  | "unknown_doctor"
   | "closed_day"
   | "outside_hours"
   | "off_grid"
@@ -59,9 +66,17 @@ export interface NearestSlot {
   doctor: string | null;
 }
 
+/** A refusal always says whether there is anywhere to send the patient next. */
+export interface RefusalTail {
+  nearest: NearestSlot[];
+  /** True when the search found nothing inside the booking horizon: say so, do not imply "busy". */
+  has_nearest: boolean;
+  nearest_note: string | null;
+}
+
 export type CheckTimeResult =
-  | { ok: true; status: "free"; day: string; time: string; doctor: string | null; nearest: NearestSlot[] }
-  | { ok: false; status: TimeRefusal; day: string; time: string; doctor: string | null; nearest: NearestSlot[] };
+  | { ok: true; status: "free"; day: string; time: string; doctor: string | null; nearest: NearestSlot[]; turn_id: string }
+  | ({ ok: false; status: TimeRefusal; day: string; time: string; doctor: string | null; turn_id: string } & RefusalTail);
 
 export interface DayAvailability {
   day: string;
@@ -75,12 +90,14 @@ export type AvailabilityResult =
   | { ok: false; reason: "bad_input"; detail: string };
 
 export type BookResult =
-  | { ok: true; appointment_id: string; day: string; time: string; doctor: string | null }
-  | { ok: false; reason: TimeRefusal | "conflict" | "not_recorded"; detail?: string };
+  | { ok: true; appointment_id: string; day: string; time: string; doctor: string | null; turn_id: string }
+  | { ok: false; reason: TimeRefusal | "conflict" | "not_recorded"; detail?: string; turn_id: string };
 
-export type CancelResult = { ok: true; appointment_id: string } | { ok: false; reason: "not_found" };
+export type CancelResult =
+  | { ok: true; appointment_id: string; turn_id: string }
+  | { ok: false; reason: "not_found"; turn_id: string };
 
-export type EscalateResult = { ok: true; notification_id: number | null };
+export type EscalateResult = { ok: true; notification_id: number | null; deduped: boolean; turn_id: string };
 
 /** Everything the model is told about the clinic, with absent fields named as absent. */
 export interface ClinicProfile {
@@ -125,7 +142,11 @@ export function clinicProfile(clinic: Clinic): ClinicProfile {
   const priced = new Map<string, { price: number; currency: string }>();
   for (const row of clinic.price_list ?? []) {
     const label = String(row?.service ?? "").trim();
+    // Zero is not "free" (2026-12-18, parent): a price of 0 in a row means nobody recorded a price,
+    // and telling a patient a service is free when it is not is the worse error. Only an explicit
+    // free marker can mean free, and the clinic record has no such marker today.
     if (!label || row.price === null || row.price === undefined) continue;
+    if (Number(row.price) === 0) continue;
     priced.set(label.toLowerCase(), { price: Number(row.price), currency: String(row.currency ?? "EGP") });
   }
   const services = (clinic.services ?? [])
@@ -181,9 +202,16 @@ function insideIntervals(clinic: Clinic, day: string, time: string, doctor: stri
 /** The next free times after a refusal, always with the day they belong to. */
 function nearestFree(clinic: Clinic, from: string, doctor: string | null, limit = 3): NearestSlot[] {
   const out: NearestSlot[] = [];
-  const start = new Date(`${from}T00:00:00Z`).getTime();
+  const tz = clinic.tz || "Africa/Cairo";
+  const today = nowNaiveInZone(tz).slice(0, 10);
+  const last = horizonLastDay(clinic, today);
+  // Start from the requested day, but never before today and never past the horizon: a search that
+  // runs past the horizon answers with days the clinic does not take bookings for.
+  const startDay = from > today ? from : today;
+  const start = new Date(`${startDay}T00:00:00Z`).getTime();
   for (let i = 0; i < 14 && out.length < limit; i += 1) {
     const day = new Date(start + i * 86_400_000).toISOString().slice(0, 10);
+    if (day > last) break;
     const slots = listAvailableSlots(day, clinic, doctor);
     for (const slot of slots) {
       const time = slot.start_at.slice(11, 16);
@@ -205,19 +233,46 @@ export function checkTime(
   time: string,
   doctorRaw?: string | null,
   now: Date = new Date(engineNowMs()),
+  turnId = "",
 ): CheckTimeResult {
-  const doctor = resolveDoctorName(clinic, doctorRaw ?? null) ?? (doctorRaw ?? null);
+  // A doctor the clinic does not have is refused, never carried (2026-12-18, verifier): the raw
+  // string used to fall through into a confirmed row naming a doctor who does not exist, and into a
+  // "free" answer the model could put in front of a patient.
+  let doctor: string | null = null;
+  const wanted = String(doctorRaw ?? "").trim();
+  if (wanted) {
+    doctor = resolveDoctorName(clinic, wanted);
+    if (!doctor) {
+      return {
+        ok: false,
+        status: "unknown_doctor",
+        day,
+        time,
+        doctor: null,
+        turn_id: turnId,
+        nearest: [],
+        has_nearest: false,
+        nearest_note: "no such doctor at this clinic",
+      };
+    }
+  }
   const tz = clinic.tz || "Africa/Cairo";
   const nowNaive = nowNaiveInZone(tz, now);
   const today = nowNaive.slice(0, 10);
-  const refuse = (status: TimeRefusal): CheckTimeResult => ({
-    ok: false,
-    status,
-    day,
-    time,
-    doctor,
-    nearest: nearestFree(clinic, day, doctor),
-  });
+  const refuse = (status: TimeRefusal): CheckTimeResult => {
+    const nearest = status === "unknown_doctor" ? [] : nearestFree(clinic, day, doctor);
+    return {
+      ok: false,
+      status,
+      day,
+      time,
+      doctor,
+      turn_id: turnId,
+      nearest,
+      has_nearest: nearest.length > 0,
+      nearest_note: nearest.length ? null : "nothing free inside the clinic's booking horizon",
+    };
+  };
   if (!isDay(day) || !isTime(time)) return refuse("bad_input");
   if (day > horizonLastDay(clinic, today)) return refuse("beyond_horizon");
   if (day < today) return refuse("past");
@@ -235,7 +290,7 @@ export function checkTime(
   const grid = templateSlots(clinic, day, doctor).find((slot) => slot.start_at.slice(11, 16) === time.slice(0, 5));
   if (!grid) return refuse("off_grid");
   if (!isSlotFree(grid.start_at, grid.end_at, clinic.id, doctor, null)) return refuse("taken");
-  return { ok: true, status: "free", day, time, doctor, nearest: [] };
+  return { ok: true, status: "free", day, time, doctor, nearest: [], turn_id: turnId };
 }
 
 export function checkAvailability(
@@ -278,31 +333,35 @@ export function bookAppointment(
   time: string,
   name: string,
   doctorRaw?: string | null,
+  turnId = "",
 ): BookResult {
   const cleanName = String(name ?? "").trim().slice(0, 80);
-  if (!cleanName) return { ok: false, reason: "not_recorded", detail: "a booking needs a patient name" };
-  const checked = checkTime(clinic, day, time, doctorRaw);
-  if (!checked.ok) return { ok: false, reason: checked.status };
+  if (!cleanName) return { ok: false, reason: "not_recorded", detail: "a booking needs a patient name", turn_id: turnId };
+  const checked = checkTime(clinic, day, time, doctorRaw, new Date(engineNowMs()), turnId);
+  if (!checked.ok) return { ok: false, reason: checked.status, turn_id: turnId };
   const start = naive(day, time);
   const end = new Date(new Date(`${start}Z`).getTime() + (clinic.slot_minutes || 20) * 60_000)
     .toISOString()
     .slice(0, 19);
+  // The insert is the check: createAppointment opens BEGIN IMMEDIATE and re-tests the conflict
+  // inside it, so two turns that both passed the check above cannot both write (2026-12-18).
   try {
-    const row = createAppointment({
-      clinic_id: clinic.id,
-      phone,
-      name: cleanName,
-      doctor_name: checked.doctor ?? undefined,
-      start_at: start,
-      end_at: end,
-      status: "confirmed",
-      source: "model_tool",
-    });
-    return { ok: true, appointment_id: row.id, day, time, doctor: checked.doctor ?? null };
+    const row = withImmediateTransaction(() =>
+      createAppointment({
+        clinic_id: clinic.id,
+        phone,
+        name: cleanName,
+        doctor_name: checked.doctor ?? undefined,
+        start_at: start,
+        end_at: end,
+        status: "confirmed",
+        source: "model_tool",
+      }),
+    );
+    return { ok: true, appointment_id: row.id, day, time, doctor: checked.doctor ?? null, turn_id: turnId };
   } catch (err) {
-    // A conflict inside the transaction is the slot going away between the check and the write.
     const message = String((err as Error)?.message ?? "");
-    if (/conflict|unique|constraint/i.test(message)) return { ok: false, reason: "conflict", detail: message };
+    if (/conflict|unique|constraint|busy/i.test(message)) return { ok: false, reason: "conflict", detail: message, turn_id: turnId };
     throw err;
   }
 }
@@ -312,18 +371,21 @@ export function cancelAppointment(ctx: ToolContext, appointmentId?: string | nul
   let id = String(appointmentId ?? "").trim();
   if (!id) {
     const active = getActiveAppointmentByPhone(ctx.phone, ctx.clinicId);
-    if (!active) return { ok: false, reason: "not_found" };
+    if (!active) return { ok: false, reason: "not_found", turn_id: ctx.turnId };
     id = active.id;
   }
-  // An appointment that is already cancelled is not cancelled again: the patient hears "there is
-  // nothing on file", which is the truth, rather than a second confirmation of a booking that is
-  // already gone (2026-12-18, caught by the tool's own test).
-  const existing = getDbInstance().prepare("SELECT status FROM appointment WHERE id = ?").get(id) as
-    | { status?: string }
-    | undefined;
-  if (!existing || String(existing.status) === "cancelled") return { ok: false, reason: "not_found" };
-  const row = cancelAppointmentById(id);
-  return row ? { ok: true, appointment_id: row.id } : { ok: false, reason: "not_found" };
+  // Read and write in one transaction: a second cancel racing the first must not confirm a booking
+  // that is already gone, and must not read "active" between the other turn's read and write.
+  const outcome = withImmediateTransaction(() => {
+    const existing = getDbInstance().prepare("SELECT status FROM appointment WHERE id = ?").get(id) as
+      | { status?: string }
+      | undefined;
+    if (!existing || String(existing.status) === "cancelled") return null;
+    return cancelAppointmentById(id);
+  });
+  return outcome
+    ? { ok: true, appointment_id: outcome.id, turn_id: ctx.turnId }
+    : { ok: false, reason: "not_found", turn_id: ctx.turnId };
 }
 
 export function rescheduleAppointment(
@@ -335,29 +397,46 @@ export function rescheduleAppointment(
 ): BookResult {
   const active = getActiveAppointmentByPhone(ctx.phone, ctx.clinicId);
   const id = String(appointmentId ?? "").trim() || (active?.id ?? "");
-  if (!id || !active || active.id !== id) return { ok: false, reason: "not_recorded", detail: "no such appointment for this phone" };
-  const checked = checkTime(clinic, day, time, active.doctor_name ?? null);
-  if (!checked.ok) return { ok: false, reason: checked.status };
+  if (!id || !active || active.id !== id) {
+    return { ok: false, reason: "not_recorded", detail: "no such appointment for this phone", turn_id: ctx.turnId };
+  }
+  const checked = checkTime(clinic, day, time, active.doctor_name ?? null, new Date(engineNowMs()), ctx.turnId);
+  if (!checked.ok) return { ok: false, reason: checked.status, turn_id: ctx.turnId };
   const start = naive(day, time);
   const end = new Date(new Date(`${start}Z`).getTime() + (clinic.slot_minutes || 20) * 60_000)
     .toISOString()
     .slice(0, 19);
-  const row = rescheduleAppointmentById(id, start, end, clinic);
-  if (!row) return { ok: false, reason: "conflict" };
-  return { ok: true, appointment_id: row.id, day, time, doctor: checked.doctor ?? null };
+  const row = withImmediateTransaction(() => rescheduleAppointmentById(id, start, end, clinic));
+  if (!row) return { ok: false, reason: "conflict", turn_id: ctx.turnId };
+  return { ok: true, appointment_id: row.id, day, time, doctor: checked.doctor ?? null, turn_id: ctx.turnId };
 }
 
 /** A question the clinic's records cannot answer becomes a row the team can see. */
+const escalationsThisTurn = new Map<string, number | null>();
+
 export function escalateToStaff(ctx: ToolContext, reason: string, whatThePatientAsked: string): EscalateResult {
+  const text = String(whatThePatientAsked ?? "").slice(0, 500);
+  const key = `${ctx.turnId}|${ctx.clinicId}|${String(reason ?? "")}|${text}`;
+  // One turn, one row: a model that escalates the same question twice must not leave two rows for
+  // the clinic to read (2026-12-18, verifier).
+  if (escalationsThisTurn.has(key)) {
+    return { ok: true, notification_id: escalationsThisTurn.get(key) ?? null, deduped: true, turn_id: ctx.turnId };
+  }
   const id = createNotification({
     clinic_id: ctx.clinicId,
     kind: "skipped",
     phone: String(ctx.phone ?? "").replace(/@.*$/, ""),
-    message: String(whatThePatientAsked ?? "").slice(0, 500),
+    message: text,
     bot_reply: null,
-    detail: { reason: String(reason ?? "model_escalation").slice(0, 120), source: "model_tool" },
+    detail: { reason: String(reason ?? "model_escalation").slice(0, 120), source: "model_tool", turn_id: ctx.turnId },
   });
-  return { ok: true, notification_id: id };
+  escalationsThisTurn.set(key, id);
+  return { ok: true, notification_id: id, deduped: false, turn_id: ctx.turnId };
+}
+
+/** Test hook: forget the per-turn escalation memory. */
+export function resetEscalationsForTests(): void {
+  escalationsThisTurn.clear();
 }
 
 function clinicFor(ctx: ToolContext): Clinic {
@@ -376,7 +455,7 @@ export function runClinicTool(name: string, args: Record<string, unknown>, ctx: 
     case "get_clinic_profile":
       return clinicProfile(clinic);
     case "check_time":
-      return checkTime(clinic, String(args.day ?? ""), String(args.time ?? ""), (args.doctor as string) ?? null);
+      return checkTime(clinic, String(args.day ?? ""), String(args.time ?? ""), (args.doctor as string) ?? null, new Date(engineNowMs()), ctx.turnId);
     case "check_availability":
       return checkAvailability(clinic, String(args.day_from ?? ""), String(args.day_to ?? ""), (args.doctor as string) ?? null);
     case "book_appointment":
@@ -387,6 +466,7 @@ export function runClinicTool(name: string, args: Record<string, unknown>, ctx: 
         String(args.time ?? ""),
         String(args.name ?? ""),
         (args.doctor as string) ?? null,
+        ctx.turnId,
       );
     case "cancel_appointment":
       return cancelAppointment(ctx, (args.appointment_id as string) ?? null);
