@@ -144,3 +144,30 @@ test("the claims it reports are the claims the block cannot back", () => {
   assert.deepEqual(closedWorldClaims("بنقبل تأمين.", clinic as never, []), ["insurance_not_recorded"]);
   assert.deepEqual(closedWorldClaims("هتدفع كاش؟", clinic as never, []), []);
 });
+
+test("a claim about being open now is checked against the clock, not the day", () => {
+  // 03:00 at a clinic that opens at 12:00: the verifier's measured case.
+  const night = { ...clinic, now: "2026-12-18T03:00" };
+  const closedNow = enforceBackedFacts("احنا فاتحين دلوقتي.", [], "ar", night as never);
+  assert.equal(closedNow.replaced, true);
+  assert.ok(closedNow.stripped.includes("open_now"));
+
+  // Same clinic, Saturday mid-afternoon: the same sentence is true.
+  const afternoon = { ...clinic, now: "2026-12-19T15:00" };
+  const openNow = enforceBackedFacts("احنا فاتحين دلوقتي.", [], "ar", afternoon as never);
+  assert.equal(openNow.replaced, false, openNow.reply);
+
+  // And the inverse claim at 15:00 is wrong.
+  const wronglyShut = enforceBackedFacts("احنا مقفولين دلوقتي.", [], "ar", afternoon as never);
+  assert.equal(wronglyShut.replaced, true);
+  assert.ok(wronglyShut.stripped.includes("closed_now"));
+
+  // 18 Dec 2026 is a Friday, the day this clinic is shut: open-at-noon is still shut now.
+  const friday = { ...clinic, now: "2026-12-18T13:00" };
+  assert.equal(enforceBackedFacts("احنا فاتحين دلوقتي.", [], "ar", friday as never).replaced, true);
+
+  // No clock in the block is not a pass.
+  const noClock = enforceBackedFacts("احنا فاتحين دلوقتي.", [], "ar", clinic as never);
+  assert.equal(noClock.replaced, true);
+  assert.ok(noClock.stripped.includes("open_now_unverified"));
+});

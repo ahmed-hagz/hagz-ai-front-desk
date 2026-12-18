@@ -342,6 +342,34 @@ const DOCTOR_SCHEDULE = /(?:بتشتغل|بيشتغل|بيداوم|بتداوم|
 /** Service nouns a clinic either records or does not: naming one is a claim about what it offers. */
 const SERVICE_NOUNS = /(?:تبييض|بليتشينج|whitening|تقويم|braces|زرع|implants?|خلع|حشو|filling|تنظيف|cleaning|عصب|root\s*canal|تركيب|فينير|veneers|زيركون|zirconia|هوليوود\s*سمايل)/i;
 
+/**
+ * Whether the clinic is open at the turn's own clock (2026-12-18, verifier: «احنا فاتحين دلوقتي» at
+ * 03:00 at a clinic that opens at 12:00). The hours check compared a day's boundaries, so a claim
+ * about *now* was never compared with the clock the block already carries. Null means the block has
+ * no clock to compare with, which is not a pass.
+ */
+const NOW_WORDS = /(?:دلوقتي|دلوقت|الان|now|right\s*now)/i;
+
+function openAt(clinic: { hours?: Record<string, string | string[]>; now?: string } | undefined): boolean | null {
+  const now = clinic?.now;
+  if (!now) return null;
+  const parts = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/.exec(now);
+  if (!parts) return null;
+  const minutes = Number(parts[4]) * 60 + Number(parts[5]);
+  const weekday = new Date(Date.UTC(Number(parts[1]), Number(parts[2]) - 1, Number(parts[3]))).getUTCDay();
+  const key = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"][weekday];
+  const label = Object.values(DAY_KEYS).find((info) => info.key === key)?.label;
+  const value = clinic?.hours?.[label ?? ""] ?? clinic?.hours?.[key];
+  const intervals = Array.isArray(value) ? value : value === undefined ? [] : [value];
+  return intervals.some((interval) => {
+    const range = /^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/.exec(String(interval).trim());
+    if (!range) return false;
+    const start = Number(range[1]) * 60 + Number(range[2]);
+    const end = Number(range[3]) * 60 + Number(range[4]);
+    return minutes >= start && minutes < end;
+  });
+}
+
 export function closedWorldClaims(
   reply: string,
   clinic:
@@ -353,6 +381,7 @@ export function closedWorldClaims(
         payment?: string[] | null;
         waiting?: string | null;
         durations?: Record<string, string> | null;
+        now?: string;
       }
     | undefined,
   toolCalls: ToolCallRecord[],
@@ -407,6 +436,13 @@ export function closedWorldClaims(
         claims.push("doctor_schedule_not_recorded");
         continue;
       }
+    }
+    if (NOW_WORDS.test(folded) && (OPEN_WORDS.test(folded) || CLOSED_WORDS.test(folded))) {
+      const open = openAt(clinic);
+      if (open === null) claims.push("open_now_unverified");
+      else if (OPEN_WORDS.test(folded) && !open) claims.push("open_now");
+      else if (CLOSED_WORDS.test(folded) && open) claims.push("closed_now");
+      continue;
     }
     if (days.length && (OPEN_WORDS.test(folded) || CLOSED_WORDS.test(folded))) {
       for (const day of days) {
@@ -463,6 +499,8 @@ export function enforceBackedFacts(
     payment?: string[] | null;
     waiting?: string | null;
     durations?: Record<string, string> | null;
+    /** The clinic-local wall clock this turn was built from, `YYYY-MM-DDTHH:MM`. */
+    now?: string;
   },
 ): { reply: string; stripped: string[]; replaced: boolean } {
   const allowedTimes = new Set<string>();
@@ -613,7 +651,7 @@ export async function runModelFirstTurn(
   const cancelledCall = toolCalls.some(
     (toolCall) => toolCall.name === "cancel_appointment" && (toolCall.result as { ok?: boolean })?.ok === true,
   );
-  const guarded = enforceBackedFacts(content, toolCalls, lang, facts.clinic);
+  const guarded = enforceBackedFacts(content, toolCalls, lang, { ...facts.clinic, now: facts.now });
   return {
     reply: guarded.reply,
     toolCalls,
