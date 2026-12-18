@@ -144,6 +144,8 @@ const PRICE_MENTION = /(\d[\d,]*)\s*(?:جنيه|ج\.م|EGP|E£|LE|pounds?|USD)/g
 const HOURS_WORDS = /(?:فاتحة|فاتحين|مقفولة|مقفول|مغلق|بنفتح|بنقفل|بيفتح|مواعيد العمل|ساعات العمل|opening hours|working hours|\bopen\b|\bclosed\b)/i;
 const CLOSED_WORDS = /(?:مقفول|مقفولة|مغلق|مغلقة|إجازة|اجازة|closed|off)/i;
 const ADDRESS_CLAIM = /(?:العيادة\s+في|العياده\s+في|عنواننا|مكاننا|the clinic is in|we are (?:in|at)|our address is)/i;
+/** «we have no doctor by that name»: a denial of existence, not a claim about her. */
+const DOCTOR_DENIAL = /(?:مفيش|مافيش|مش\s*عندنا|لا\s*يوجد|there\s+is\s+no|we\s+don'?t\s+have|no\s+(?:doctor|dentist))/i;
 // «د.» and «دكتور» as a title, never a bare «د» inside a word.
 const DOCTOR_MENTION = /(?<![\u0600-\u06FF])(?:د\.|دكتور|دكتورة|Dr\.?)\s*([\u0600-\u06FFA-Za-z][\u0600-\u06FFA-Za-z]{1,20})/g;
 
@@ -322,6 +324,19 @@ function daysNamed(text: string): Array<{ key: string; label: string }> {
 }
 
 /**
+ * Sentences, with «د.» and «Dr.» kept whole.
+ *
+ * A period after the doctor title is not the end of a sentence: splitting on it cut «د. مجهول» in
+ * two and the doctor guard then saw neither half (2026-12-18).
+ */
+export function sentencesOf(text: string): string[] {
+  const protectedText = String(text ?? "")
+    .replace(/(?<![\u0600-\u06FF])د\.\s*/g, "دكتور ")
+    .replace(/\bDr\.\s*/gi, "Doctor ");
+  return protectedText.split(/(?<=[.!؟?\n])\s+/).filter((sentence) => sentence.trim());
+}
+
+/**
  * Closed-world claims (2026-12-18, parent and verifier).
  *
  * Adding shapes one at a time left the class open: «بنقبل تأمين مصر للتأمين» or «الكشف بياخد نص
@@ -340,7 +355,7 @@ const DURATION_WORDS = /(?:بياخد|بتاخد|بيستغرق|بتستغرق|�
 const FREE_WORDS = /(?:مجاني|مجانا|ببلاش|فري|free|خصم|discount|عرض\s*خاص)/i;
 const OPEN_WORDS = /(?:فاتحه|فاتحين|مفتوح|بنفتح|بيفتح|شغالين|بنشتغل|open)/i;
 const EVERY_DAY = /(?:كل\s*يوم|يوميا|every\s*day|daily)/i;
-const OFFER_VERB = /(?:بنعمل|بنعمله|بنعملك|بنقدم|بنوفر|we\s+offer|we\s+do|we\s+provide)/i;
+const OFFER_VERB = /(?:بنعمل|بنعمله|بنعملك|بنقدم|بنوفر|we\s+offer|we\s+do\b|we\s+provide)/i;
 const DOCTOR_SCHEDULE = /(?:بتشتغل|بيشتغل|بيداوم|بتداوم|موجود|شيفت|shift|schedule|available|بيبدا|بتبدا)/i;
 /** Leave, in the words a patient or the model uses for it (2026-12-18, verifier). */
 const LEAVE_WORDS = /(?:اجازه|leave|مسافر|مش\s*موجود|مش\s*متاح|عطله|\boff\b)/i;
@@ -395,7 +410,7 @@ export function closedWorldClaims(
   const toolText = foldArabic(JSON.stringify(toolCalls ?? []));
   const serviceNames = (clinic?.services ?? []).map((service) => foldArabic(service.name)).filter(Boolean);
   const doctorNames = (clinic?.doctors ?? []).map((doctor) => foldArabic(doctor.name)).filter(Boolean);
-  const sentences = String(reply ?? "").split(/(?<=[.!؟?\n])\s+/).filter((sentence) => sentence.trim());
+  const sentences = sentencesOf(reply);
 
   const offersService = (folded: string): boolean => {
     if (!serviceNames.length) return false;
@@ -567,10 +582,16 @@ export function enforceBackedFacts(
     const knownWords = known.map((name) =>
       name.replace(/^(?:د\.?|دكتور|دكتورة|Dr\.?)\s*/i, "").replace(/\s+/g, " ").trim().split(" ")[0],
     );
-    for (const match of toAsciiDigits(reply).matchAll(DOCTOR_MENTION)) {
-      const bare = match[1].replace(/\s+/g, " ").trim();
-      const matchesKnown = knownWords.some((word) => word && (word === bare || word.startsWith(bare) || bare.startsWith(word)));
-      if (!matchesKnown) stripped.push(`doctor:${match[0].trim()}`);
+    // A sentence that denies the clinic has a doctor by that name is not a claim about her
+    // (2026-12-18, verifier): «مفيش دكتورة اسمها سارة عندنا» is true, and answering it with
+    // "I am not sure" is the clinic looking evasive. The leave guard still bites on «في أجازة».
+    for (const sentence of sentencesOf(reply)) {
+      if (DOCTOR_DENIAL.test(foldArabic(sentence))) continue;
+      for (const match of toAsciiDigits(sentence).matchAll(DOCTOR_MENTION)) {
+        const bare = match[1].replace(/\s+/g, " ").trim();
+        const matchesKnown = knownWords.some((word) => word && (word === bare || word.startsWith(bare) || bare.startsWith(word)));
+        if (!matchesKnown) stripped.push(`doctor:${match[0].trim()}`);
+      }
     }
   }
   // A day the reply says the clinic is closed on must actually be closed (2026-12-18, parent):

@@ -197,3 +197,17 @@ test("a doctor's leave is not recorded, so it is not stated", () => {
   // And it must not touch a statement that is not about leave.
   assert.equal(guarded("د. سارة موجودة الساعة 4.", backed).replaced, false);
 });
+
+test("a true denial that the clinic has such a doctor is not replaced", () => {
+  // The clinic has د. سارة, not a doctor called سارة under another title; the denial is true.
+  const denial = guarded("مفيش دكتورة اسمها سارة عندنا.");
+  assert.equal(denial.replaced, false, denial.reply);
+  const english = guarded("We don't have a doctor called Sara.");
+  assert.equal(english.replaced, false, english.reply);
+  // A claim that an unknown doctor exists is still caught.
+  const invented = guarded("د. مجهول موجود عندنا.");
+  assert.equal(invented.replaced, true);
+  assert.ok(invented.stripped.some((item) => item.startsWith("doctor:")));
+  // And a leave claim about a real doctor still bites.
+  assert.equal(guarded("د. سارة في أجازة الأسبوع ده.").replaced, true);
+});
