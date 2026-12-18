@@ -40,3 +40,29 @@ export function phoneKey(customerId: string | null | undefined): string {
   if (isLidId(raw)) return raw.toLowerCase();
   return raw.replace(/@.*$/, "");
 }
+
+/**
+ * One patient's number in E.164, or null when the digits cannot be one (2026-12-18).
+ *
+ * `getActiveAppointmentByPhone` used to match on the last nine digits, so any two numbers sharing
+ * a tail were treated as the same patient and a stranger was shown someone else's booking. The
+ * comparison is now exact, on this key, and a number that cannot be keyed is not a match at all:
+ * a missing appointment makes the bot ask, a wrong one makes it discuss a stranger's booking.
+ *
+ * Accepted: a national number with a trunk zero («01000000020»), an international one with a
+ * country code (11-15 digits, «201000000020»), and the «00» international prefix. A bare short
+ * number is ambiguous - 10 digits is a national number in dozens of countries - so it is refused
+ * rather than guessed into this clinic's country.
+ */
+export function toE164(raw: string | null | undefined, countryCode = "20"): string | null {
+  const digits = String(raw ?? "").replace(/\D/g, "");
+  if (!digits) return null;
+  const international = digits.startsWith("00") ? digits.slice(2) : digits;
+  if (international.startsWith("0")) {
+    const national = international.slice(1);
+    if (national.length < 8 || national.length > 12) return null;
+    return countryCode + national;
+  }
+  if (international.length >= 11 && international.length <= 15) return international;
+  return null;
+}

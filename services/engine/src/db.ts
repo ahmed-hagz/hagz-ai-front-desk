@@ -18,7 +18,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { doctorKey } from "./doctors.js";
-import { phoneKey } from "./phoneIds.js";
+import { phoneKey, toE164 } from "./phoneIds.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 // services/engine/src → ai-front-desk root
@@ -385,6 +385,11 @@ export function getDbInstance(): Database.Database {
   // (2026-12-11). Joins and lookups compare this key instead of the raw string.
   instance.function("phone_key", { deterministic: true }, (value: unknown) =>
     phoneKey(typeof value === "string" ? value : null),
+  );
+  // Appointment lookups compare patients on the E.164 form, exactly (2026-12-18): the old
+  // last-nine-digit match handed one patient another patient's booking.
+  instance.function("e164", { deterministic: true }, (value: unknown) =>
+    toE164(typeof value === "string" ? value : null),
   );
 
   // Statement cache prevents ephemeral statement destruction & V8 GC native crash on Node 22/24

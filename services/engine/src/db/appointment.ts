@@ -15,6 +15,7 @@ import { engineNowMs } from "@ai-front-desk/contracts";
 import { randomUUID } from "node:crypto";
 import { getDbInstance, withImmediateTransaction } from "../db.js";
 import { doctorKey } from "../doctors.js";
+import { isLidId, toE164 } from "../phoneIds.js";
 import { cleanPatientName } from "../patientName.js";
 import { AppError } from "../errors.js";
 import { ensureClinicId, type Clinic } from "./clinic.js";
@@ -221,18 +222,25 @@ export function getActiveAppointmentByPhone(
   currentTimeLocal?: string,
 ): Appointment | null {
   const db = getDbInstance();
-  const bareDigits = phone.replace(/\D/g, "");
-  const last9 = bareDigits.length >= 9 ? bareDigits.slice(-9) : (bareDigits || phone);
+
+  // The match is exact, on one key (2026-12-18). It used to be `phone = ? OR phone LIKE
+  // '%<last nine digits>%'`, so a stranger whose number shared its last nine digits was handed
+  // another patient's booking - their time, their doctor, their appointment id. Both sides are
+  // normalised to E.164 and compared as equals; a number that cannot be normalised (a `@lid`
+  // contact, a bare short number) matches nothing, because asking the patient is recoverable and
+  // discussing someone else's appointment with them is not.
+  const key = isLidId(phone) ? String(phone).trim().toLowerCase() : toE164(phone);
+  if (!key) return null;
+  const keyed = isLidId(phone) ? `LOWER(phone) = ?` : `e164(phone) = ?`;
 
   // Exclude completed or cancelled or no_show appointments
   const baseWhere = `
     WHERE clinic_id = ?
-      AND (phone = ? OR phone LIKE ? ${last9 ? "OR phone LIKE ?" : ""})
+      AND ${keyed}
       AND status IN ('pending', 'confirmed')
       AND (attendance_status IS NULL OR attendance_status NOT IN ('completed', 'cancelled', 'no_show'))
   `;
-  const params: any[] = [clinicId, phone, `%${phone}%`];
-  if (last9) params.push(`%${last9}`);
+  const params: any[] = [clinicId, key];
 
   // 1. If currentTimeLocal is provided, look for future/current appointment first (closest next)
   if (currentTimeLocal) {

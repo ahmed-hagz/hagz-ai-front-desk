@@ -165,7 +165,7 @@ import { dateLabel, dateLabelWithYear } from "./dateLabel.js";
 import { DEFAULT_DOCTOR_AR, DEFAULT_DOCTOR_EN, doctorIdFor } from "./doctors.js";
 import { cleanPatientName } from "./patientName.js";
 import { clinicServiceNames, needsServiceChoice, resolveService } from "./serviceResolve.js";
-import { isLidId, phoneKey } from "./phoneIds.js";
+import { isLidId, phoneKey, toE164 } from "./phoneIds.js";
 import {
   clearTakeoverHolding,
   getConversationState,
@@ -1001,11 +1001,16 @@ interface AppointmentSnapshot {
 
 function snapshotAppointment(phone: string, clinicId: number): AppointmentSnapshot {
   try {
+    // Exact match on the E.164 key, not a tail match (2026-12-18): the loose form here was the
+    // same defect as the one in getActiveAppointmentByPhone - a number sharing its last digits
+    // read another patient's row, and a turn could decide it had just booked when it had not.
+    const key = toE164(phone);
+    if (!key) return { id: null, status: null, start_at: null, count: 0, attendance: null };
     const rows = getDbInstance()
       .prepare(
-        "SELECT id, status, start_at, attendance_status FROM appointment WHERE clinic_id = ? AND replace(replace(replace(phone,'+',''),'@c.us',''),'@s.whatsapp.net','') LIKE ? ORDER BY created_at DESC",
+        "SELECT id, status, start_at, attendance_status FROM appointment WHERE clinic_id = ? AND e164(phone) = ? ORDER BY created_at DESC",
       )
-      .all(clinicId, `%${phone.replace(/\D/g, "")}%`) as Array<{
+      .all(clinicId, key) as Array<{
       id: string;
       status: string;
       start_at: string;
