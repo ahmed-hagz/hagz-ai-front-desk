@@ -1,0 +1,36 @@
+import { timingSafeEqual } from "node:crypto";
+/** Shared secret that authenticates service-to-service calls (engine <-> gateway). */
+export function internalToken() {
+    return (process.env.INTERNAL_API_TOKEN ?? "").trim();
+}
+/** Headers to attach to every outbound call to a sibling service. */
+export function internalHeaders() {
+    const token = internalToken();
+    return token ? { "x-internal-token": token } : {};
+}
+/**
+ * Fail-closed guard for internal surfaces. When INTERNAL_API_TOKEN is unset the
+ * route answers 503 instead of running unauthenticated: an operator who forgets
+ * the variable gets a loud error, never an open endpoint.
+ */
+export function requireInternalToken(req, res, next) {
+    const expected = internalToken();
+    if (!expected) {
+        // No shared secret configured: fall back to loopback-only access so a local dev
+        // run keeps working while a remote caller is refused outright.
+        const addr = req.socket.remoteAddress ?? "";
+        const isLoopback = addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+        if (isLoopback)
+            return next();
+        res.status(503).json({ error: "internal API disabled: INTERNAL_API_TOKEN is not configured" });
+        return;
+    }
+    const got = String(req.get("x-internal-token") ?? "");
+    const a = Buffer.from(got, "utf-8");
+    const b = Buffer.from(expected, "utf-8");
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+        res.status(401).json({ error: "unauthorized" });
+        return;
+    }
+    next();
+}

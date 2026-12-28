@@ -210,6 +210,57 @@ export class PairingDetector {
  * a rejection means ignore the message entirely — no engine call, no reply, not even the
  * fallback (requirement #5).
  */
+/**
+ * Message kinds a person sends on purpose. Everything else WhatsApp emits is machinery.
+ *
+ * 2026-12-17 live: the freshly paired session answered a `notification_template` event — a
+ * system notice with no body and no author — with the engine's empty-message line, and that
+ * line reached a stranger's chat seconds after pairing. The guard below had asked only
+ * "is this fresh and direct", never "is this a person typing". These are the types a patient
+ * actually produces; the engine already names each of them deliberately (`mediaNotice`,
+ * `mediaReviewNotice`, the voice-note path), so they are allowed through.
+ */
+export const PATIENT_MESSAGE_TYPES = new Set([
+  "chat",
+  "image",
+  "video",
+  "audio",
+  "ptt",
+  "voice",
+  "document",
+  "sticker",
+  "location",
+  "vcard",
+  "contact_card",
+]);
+
+/** Zero-width marks and spaces: a body made only of these carries no words. */
+const INVISIBLE = /[\u200b-\u200f\u2060\ufeff]/g;
+
+/**
+ * Decide whether an inbound event is a person writing, before any engine work.
+ *
+ * A type outside `PATIENT_MESSAGE_TYPES` (notification_template, biz_content_placeholder,
+ * revoked, groups_v4_invite, interactive, e2e_notification, call_log …) is a system event and
+ * is never answered, whatever its body looks like. A plain text with no words — empty, spaces,
+ * or zero-width marks only — never starts a conversation either.
+ */
+export function isPatientTyping(msg: {
+  type?: string;
+  body?: string;
+  hasMedia?: boolean;
+}): FilterDecision {
+  const type = String(msg.type ?? "").trim();
+  if (type && !PATIENT_MESSAGE_TYPES.has(type)) {
+    return { allowed: false, reason: `system event (type=${type})` };
+  }
+  const words = String(msg.body ?? "").replace(INVISIBLE, "").trim();
+  if (words.length > 0) return { allowed: true, reason: "ok" };
+  // A deliberate non-text kind (photo, voice note, sticker, location) carries no body by design.
+  if (type && type !== "chat") return { allowed: true, reason: "ok" };
+  return { allowed: false, reason: "empty body" };
+}
+
 export class InboundFilter {
   private readonly backlog: BacklogGuard;
   private readonly rate: ReplyRateLimiter;

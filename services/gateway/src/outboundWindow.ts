@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { logOutbound } from "./logRecipient.js";
 import { closeSync, mkdirSync, openSync } from "node:fs";
 import path from "node:path";
 
@@ -52,13 +53,25 @@ export function createOutboundGate(file = ":memory:", now = Date.now, transportS
       write.run(route.scope, route.clinic, key, from, at);
       return true;
     },
+    /**
+     * Does this chat already have a conversation on record? A prior accepted inbound is the proof.
+     * Used to tell a patient who sent only spaces mid-conversation (answer it) from an empty body
+     * in a chat that never spoke to us (nothing to answer — the 2026-12-17 shape).
+     */
+    hasConversation(route: OutboundRoute, from: string): boolean {
+      const key = recipientKey(from);
+      if (!key) return false;
+      const row = read.get(route.scope, route.clinic, key);
+      return Boolean(row && withinAge(Number(row.at_ms), now(), BROWSER_PROOF_MAX_AGE_DAYS * DAY_MS));
+    },
     // The only caller of either raw transport sender. Every branch validates stored proof before
     // invoking the capability, and an audit write error fails closed without sending anything.
     async deliver(req: Request) {
       const key = recipientKey(req.recipient);
       const current = now();
       const proof = req.route && key ? read.get(req.route.scope, req.route.clinic, key) : undefined;
-      const reason = req.testBlocked ? "outbound_test_mode" : !req.route || req.route.clinic !== req.clinic ? "outbound_clinic_mismatch"
+      const reason = !req.text || !String(req.text).trim() ? "outbound_empty_body"
+        : req.testBlocked ? "outbound_test_mode" : !req.route || req.route.clinic !== req.clinic ? "outbound_clinic_mismatch"
         : blockRecipient(req.recipient) ? "fixture_recipient"
         : !proof ? "no_prior_inbound" : req.template ? "outbound_templates_disabled"
         : req.route.transport === "cloud" && !insideOutboundWindow(Number(proof.at_ms), current) ? "cloud_window_closed"
@@ -70,6 +83,10 @@ export function createOutboundGate(file = ":memory:", now = Date.now, transportS
       }
       const target = String(proof!.target);
       if (!transportSend) throw new Error("WhatsApp transport not installed");
+      // Every outbound names its recipient (2026-12-14: without this, an unintended send could only
+      // be narrowed to a set of chats, never identified). A browser send is logged by the browser
+      // sender it hands off to; a cloud send never reaches that sender, so it is logged here.
+      if (req.route!.transport === "cloud") logOutbound(target, req.text, { path: req.path, clinic: req.clinic });
       try {
         await transportSend(req.route!, target, req.text);
       } catch (err) {
