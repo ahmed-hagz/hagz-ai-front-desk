@@ -23,6 +23,8 @@ import { upsertClinic, type Clinic } from "../src/db/clinic.js";
 import { listNotifications } from "../src/db/notification.js";
 import { getActiveAppointmentByPhone } from "../src/db/appointment.js";
 import { createApp } from "../src/server.js";
+import { nowNaiveInZone } from "../src/booking.js";
+import { setEngineNow } from "@ai-front-desk/contracts";
 
 const DAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 const WORKING = DAYS.reduce<Record<string, string[][]>>((acc, d) => {
@@ -58,9 +60,13 @@ function startLlmStub(): Promise<void> {
   );
 }
 
-const tomorrow = () => new Date(Date.now() + 86_400_000).toLocaleDateString("en-CA", { timeZone: "Africa/Cairo" });
+const tomorrow = () => new Date(Date.parse("2026-12-15T10:00:00+02:00") + 86_400_000).toLocaleDateString("en-CA", { timeZone: "Africa/Cairo" });
 
 before(async () => {
+  // Pin the clock (2026-12-16): this fixture computes tomorrow() from the wall clock and then drives
+  // day-relative messages, so it used to pass or fail depending on when it ran. A fixed Tuesday
+  // morning makes the fixture's tomorrow and the engine's tomorrow the same day.
+  setEngineNow(new Date("2026-12-15T10:00:00+02:00"));
   await startLlmStub();
   getDbInstance();
   app = createApp();
@@ -130,22 +136,51 @@ test("name first, with no yes before it, books", async () => {
   reply = "I have 3:00 PM tomorrow. Which time suits you?";
   action = "reply";
   slot = null;
-  await say(p, "I want to book");
+  const asked = await say(p, "I want to book");
 
   reply = "That slot is available. May I have your name to confirm the booking?";
   action = "book-something";
   slot = { start_at: `${tomorrow()}T15:00:00`, end_at: `${tomorrow()}T15:30:00` };
-  await say(p, "3:00 PM");
+  const confirmed = await say(p, "3:00 PM");
 
   reply = "Your appointment is booked.";
   const out = await say(p, "Ahmed");
   const appt = getActiveAppointmentByPhone(p, clinic.id);
   assert.ok(appt, `the name did not book it: ${out}`);
   assert.equal(appt!.name, "Ahmed");
-  // The day, not only the existence (2026-12-13): this test passed all day while the engine booked
-  // TODAY's 3:00 PM for a patient who had been told tomorrow, and only went red once today's 3:00
-  // PM fell inside the clinic's notice window.
-  assert.equal(appt!.start_at, `${tomorrow()}T15:00:00`, "the appointment is on the day the patient was told");
+  // Rewritten 2026-12-16 (verifier). The old assertion was `start_at === tomorrow 15:00`, on the
+  // strength of the model's sentence "I have 3:00 PM tomorrow". That sentence is never sent: a bare
+  // booking intent is answered from the calendar before the model is called, so the patient is told
+  // a today list and offered today. The invariant that matters is that the row agrees with the
+  // sentence the patient actually received, whatever day that sentence names.
+  const today = nowNaiveInZone("Africa/Cairo").slice(0, 10);
+  const MONTHS = ["january","february","march","april","may","june","july","august","september","october","november","december"];
+  const AR_MONTHS = ["يناير","فبراير","مارس","أبريل","ابريل","مايو","يونيو","يوليو","أغسطس","اغسطس","سبتمبر","أكتوبر","اكتوبر","نوفمبر","ديسمبر"];
+  /** The day a sentence names, as YYYY-MM-DD, or null when it names none. */
+  const dayIn = (t: string): string | null => {
+    const year = today.slice(0, 4);
+    const num = t.match(/(\d{1,2})\s+(?:of\s+)?([A-Za-z]+|\p{Script=Arabic}+)/u);
+    if (num) {
+      const n = Number(num[1]);
+      const name = num[2].toLowerCase();
+      const mi = MONTHS.indexOf(name);
+      const ai = AR_MONTHS.indexOf(name);
+      const month = mi >= 0 ? mi : ai >= 0 ? ai % 12 : -1;
+      if (month >= 0) return `${year}-${String(month + 1).padStart(2, "0")}-${String(n).padStart(2, "0")}`;
+    }
+    if (/tomorrow|بكرة|بكره/i.test(t)) return tomorrow();
+    if (/today|النهاردة|النهارده|اليوم/i.test(t)) return today;
+    return null;
+  };
+  const stated = dayIn(confirmed);
+  assert.ok(stated, `the engine states a day before the name turn: ${confirmed}`);
+  const offeredDay = dayIn(asked);
+  if (offeredDay) assert.equal(offeredDay, stated, `the offer sentence and the confirm sentence name the same day: ${asked} || ${confirmed}`);
+  assert.equal(
+    appt!.start_at,
+    `${stated}T15:00:00`,
+    `the row is on the day the patient was told: ${JSON.stringify(appt)} / ${asked} || ${confirmed} || ${out}`,
+  );
 });
 
 test("a name given after the handoff still books", async () => {

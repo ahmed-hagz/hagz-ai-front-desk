@@ -151,18 +151,20 @@ test("a reminder for a slot far enough ahead is still written", () => {
   assert.equal(rows.length, 2);
 });
 
-test("a booking request does not end a receptionist's takeover, and staff are alerted", async () => {
+test("a booking request reopens a receptionist's takeover, and staff are alerted", async () => {
   const phone = "20100020005";
   await say(phone, "السلام عليكم");
   setHumanTakeover(phone, true, clinic.id);
   reply = { intent: "book", confidence: 0.95, action: "book-something", reply: "تمام.", slot: null };
   const out = await say(phone, "عايز أحجز");
-  // The holding line is allowed once; a slot offer is not.
-  assert.equal(/9:00|9:20|أنهي وقت|تحب أحجز/.test(out), false, `the bot started booking a held chat: ${out}`);
+  // 2026-12-14 (parent): a request to book is a booking, whatever words it arrives in, and it may
+  // never end in the holding line. The chat comes back to the bot and this turn answers it.
+  assert.equal(/وصلت رسالتك|فريق العيادة|clinic team/i.test(out), false, `a booking request is never the holding line: ${out}`);
+  assert.ok(out.trim().length > 0, "the request is answered");
   const row = getDbInstance()
     .prepare("SELECT human_takeover FROM conversation_state WHERE customer_id = ? AND clinic_id = ?")
     .get(phone, clinic.id) as { human_takeover: number } | undefined;
-  assert.equal(row?.human_takeover, 1, "the takeover was cancelled by a booking request");
+  assert.equal(row?.human_takeover, 0, "the chat came back to the bot for the booking");
   const alerts = listNotifications(clinic.id, { kinds: ["takeover"] }).filter((n: any) => n.phone === phone);
   assert.ok(alerts.length >= 1, "staff were not told the patient wants to book");
 });

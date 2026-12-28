@@ -129,6 +129,9 @@ test("the answer to the name question is never the name, and the question is ask
   const phone = "+201000003011";
   propose = { start_at: `${shift(today(), 3)}T10:00:00`, end_at: `${shift(today(), 3)}T10:20:00` };
   let reply = await say(clinic.id, phone, "عايز أحجز مع د. النور");
+  // 2026-12-15: a bare yes to a list of times asks which one, so the patient names a time before the
+  // name question can arrive. Everything after this point is unchanged.
+  if (/أنهي وقت|which time/i.test(reply)) reply = await say(clinic.id, phone, "الساعة 10:00");
   for (let i = 0; i < 5 && !/اسم حضرتك|what should I write/.test(reply); i++) {
     reply = await say(clinic.id, phone, "أيوه");
   }
@@ -192,7 +195,9 @@ test("a raised notice period says so, and a real race still says taken", async (
   propose = { start_at: `${day}T16:00:00`, end_at: `${day}T16:20:00` };
   await say(clinic.id, phone, "عايز أحجز مع د. النور");
   updateClinic(clinic.id, { min_lead_minutes: gapMinutes + 120 });
-  const reply = await say(clinic.id, phone, "أيوه");
+  // 2026-12-15: a bare yes to a list asks which time, so the patient names the time the model
+  // proposed — 4 PM on the day this test picked. The copy under test is unchanged.
+  const reply = await say(clinic.id, phone, `الساعة 4:00 مساءً يوم ${day}`);
   updateClinic(clinic.id, { min_lead_minutes: 0 });
   assert.match(reply, /إشعار|notice/, `the copy names the notice period: ${reply}`);
   assert.doesNotMatch(reply, /عدّى خلاص|already passed/, `and does not call a future slot past: ${reply}`);

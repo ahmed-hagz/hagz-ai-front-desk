@@ -274,10 +274,12 @@ test("a doctor change with a different slot length says so and re-offers, not \"
     await say(multi.id, phone, "اسمي سارة علي");
     modelAction = "reply";
     modelReply = "تمام، د. هاني متاح.";
-    await say(multi.id, phone, "خليها مع د. هاني");
+    // 2026-12-15: the length copy for the new doctor is what this test is about. It comes on the
+    // turn that changes the doctor, because that is when the hold stops fitting the grid; the old
+    // version reached it a turn later through a bare yes, which no longer chooses a time.
+    const reply = await say(multi.id, phone, "خليها مع د. هاني");
     modelAction = "book-something";
     modelReply = "تمام.";
-    const reply = await say(multi.id, phone, "تمام");
     assert.match(reply, /د\. هاني/, `the copy names the new doctor: ${reply}`);
     assert.match(reply, /30|20/, `and explains the length difference: ${reply}`);
     assert.doesNotMatch(reply, /اتحجز قبل رسالتك|taken a moment ago/, `it is not the slot-race copy: ${reply}`);

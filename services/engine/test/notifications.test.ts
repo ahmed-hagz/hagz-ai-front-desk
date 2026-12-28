@@ -33,6 +33,8 @@ import {
 import { createUser } from "../src/db/user.js";
 import { signPortalToken } from "../src/portalAuth.js";
 import { createApp } from "../src/server.js";
+import { setEngineNow } from "@ai-front-desk/contracts";
+import { transientReply } from "../src/handoff.js";
 
 const work = mkdtempSync(path.join(tmpdir(), "afd-notif-"));
 process.env.DB_PATH = path.join(work, "notif.db");
@@ -103,12 +105,16 @@ function event(app: ReturnType<typeof createApp>, phone: string, text: string) {
 }
 
 before(async () => {
+  // Pinned (2026-12-16): this fixture needs several bookable hours TODAY, so it went red once the
+  // afternoon ran out of slots. A fixed morning makes "today" a day with a full grid.
+  setEngineNow(new Date("2026-12-15T07:00:00Z"));
   await startLlmStub();
   process.env.LLM_BASE_URL = `http://127.0.0.1:${(llmServer!.address() as AddressInfo).port}`;
   upsertClinic({ name: "عيادة التنبيهات", address: "شارع ١", working_hours: WORKING, slot_minutes: 20, tz: "Africa/Cairo" });
 });
 
 after(() => {
+  setEngineNow(null);
   resetDbInstance();
   if (llmServer) llmServer.close();
   rmSync(work, { recursive: true, force: true });
@@ -332,9 +338,13 @@ test("notifications API: unseen counts, then mark all seen", async () => {
 test("an explicit request for a person queues a real takeover even when the provider is down", async () => {
   const app = createApp();
   const clinic = getClinic()!;
+  // The expected line comes from the engine's own constant, not a copy of it: the wording was made
+  // usable on 2026-12-15 (it now says the message is saved and offers to carry the booking on), and
+  // a copied literal turns a wording change into a false failure instead of checking that the
+  // patient-facing fallback is the handoff line.
   for (const [phone, text, expected] of [
-    ["01145670881", "Can I talk to a person?", "I have passed your message to the clinic team and someone will get back to you here."],
-    ["01145670882", "عايز أكلم حد", "بعتّ رسالتك لفريق العيادة وحد هيرد عليك هنا."],
+    ["01145670881", "Can I talk to a person?", transientReply("en")],
+    ["01145670882", "عايز أكلم حد", transientReply("ar")],
   ]) {
     llmMode = "empty";
     try {

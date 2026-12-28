@@ -28,6 +28,7 @@ import { reconcileMissingReminders } from "../src/db/reminder.js";
 import { cleanPatientName, PATIENT_NAME_MAX } from "../src/patientName.js";
 import { scrubForeignPhones } from "../src/guards.js";
 import { createApp } from "../src/server.js";
+import { upsertConversationState } from "../src/db/conversationState.js";
 import { signPortalToken } from "../src/portalAuth.js";
 import type { Express } from "express";
 
@@ -126,6 +127,9 @@ test("a name is capped and cleaned, and an empty one is refused", () => {
 });
 
 test("an empty body is answered plainly and never reaches the model", async () => {
+  // An empty body only draws the notice in a chat that already has a conversation (2026-12-17:
+  // in a fresh chat it would be speaking first, which is how a system event reached a stranger).
+  upsertConversationState("+201000000613", { state: "welcome", context: {} }, clinic.id);
   const res = await request(app)
     .post("/internal/event")
     .set("x-internal-token", TOKEN)
@@ -217,4 +221,13 @@ test("a phone number that belongs to neither the clinic nor this patient never l
   const plain = scrubForeignPhones("تحب أحجزلك بكرة الساعة 10؟", clinicPhone, patientPhone);
   assert.equal(plain.text, "تحب أحجزلك بكرة الساعة 10؟");
   assert.deepEqual(plain.found, []);
+});
+
+test("the phone scrubber preserves a standalone calendar date in a booking sentence, not a phone", () => {
+  const reply = "تحب أحجز يوم 2026-12-20 الساعة 14:30؟ رقم تاني: 01099887766.";
+  const result = scrubForeignPhones(reply);
+  assert.equal(result.text, "تحب أحجز يوم 2026-12-20 الساعة 14:30؟ رقم تاني: ****.");
+  assert.deepEqual(result.found, ["01099887766"]);
+  const invalid = scrubForeignPhones("Should I book 2026-02-30 at 10:30?");
+  assert.match(invalid.text, /\*\*\*\*/);
 });

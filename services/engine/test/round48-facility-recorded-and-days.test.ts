@@ -185,14 +185,16 @@ test("D: the natural day expressions ask which day", async () => {
   }
 });
 
+// «الأسبوع الجاي» is a real day now (2026-12-15, parent), so these two use a phrase that names no
+// single day: the day-question rule is what they test, not the week parser.
 test("D: a conversational answer that names no day asks instead of offering today", async () => {
   reply = "عندنا مواعيد 9:00 صباحاً و10:00 صباحاً.";
-  const out = await say(phone(), "الأسبوع الجاي");
+  const out = await say(phone(), "آخر الأسبوع");
   assert.match(out, /أنهي يوم/, `a day-less answer went out: ${out}`);
 });
 
 test("D: a reply that names the day is left alone", async () => {
   reply = "أقرب مواعيد متاحة بكرة 10:00 صباحاً و10:30 صباحاً.";
-  const out = await say(phone(), "الأسبوع الجاي");
+  const out = await say(phone(), "آخر الأسبوع");
   assert.match(out, /بكرة/, `a reply that named the day was overwritten: ${out}`);
 });

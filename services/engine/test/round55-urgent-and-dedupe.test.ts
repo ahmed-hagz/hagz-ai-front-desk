@@ -149,13 +149,18 @@ test("the same question after the window is a new row", async () => {
   assert.equal(notes(p).length, 2, `the window never expires: ${notes(p).length}`);
 });
 
-test("the reply decides: an emergency reply makes it urgent even when no list word matches", async () => {
+test("the patient decides: a stated symptom makes it urgent, and the advice is kept", async () => {
+  // 2026-12-15 (parent): urgency is a property of the patient's message, never of the model's reply.
+  // «نازف من امبارح» is the patient saying it, so this turn is urgent whatever the reply says.
   const p = phone();
   reply = "الأعراض دي بتتطلب توجه للطوارئ فوراً. خد بالك من نفسك.";
   const out = await say(p, "نازف من امبارح");
-  assert.equal(notes(p).length, 1, "an emergency reply wrote no row");
+  assert.equal(notes(p).length, 1, "a stated symptom wrote no row");
   assert.match(out, /طوارئ/, `the emergency advice was dropped: ${out}`);
-  assert.match(out, /أحجزلك|أقرب ميعاد/, `no booking offer beside the advice: ${out}`);
+  // This assertion moved on 2026-12-25 (parent): it used to require a booking offer beside the
+  // emergency advice. An offer next to "go to A&E" reads as an alternative to going, so an emergency
+  // turn now carries the direction and nothing to wait for.
+  assert.doesNotMatch(out, /أحجزلك|أقرب ميعاد/, `a booking offer went out on an emergency turn: ${out}`);
 });
 
 test("someone else's pain is not this patient's emergency", async () => {
@@ -172,12 +177,37 @@ test("a past injury is not a present emergency", async () => {
   assert.equal(notes(p).length, 0, "a past injury wrote a row");
 });
 
-test("a third-party message whose reply points at an emergency is still urgent", async () => {
+test("somebody else in trouble now is an emergency row, whoever the patient is", async () => {
+  // 2026-12-24, parent: this test used to assert no row at all for «my friend is bleeding badly».
+  // That assertion moved, and the reason is his rule: a message reporting that someone is in trouble
+  // now writes an emergency row, because a receptionist must see it. What the old test was protecting
+  // against - a reply about someone else's emergency turning this chat urgent - is still covered by
+  // the two cases below, and by the reply never being the signal.
   const p = phone();
   reply = "Your friend needs emergency care now — go to the nearest hospital.";
-  const out = await say(p, "my friend is bleeding badly");
-  assert.equal(notes(p).length, 1, "an emergency reply about a third party wrote no row");
-  assert.match(out, /hospital/i, `the emergency advice was dropped: ${out}`);
+  await say(p, "my friend is bleeding badly");
+  const rows = notes(p);
+  assert.equal(rows.length, 1, "a third party in trouble now wrote no row");
+  assert.equal(rows[0].kind, "emergency");
+
+  const ar = phone();
+  reply = "ده محتاج طوارئ فوراً، روح أقرب مستشفى.";
+  await say(ar, "والدي بيتنزف ومحتاج دكتور حالاً");
+  assert.equal(notes(ar).length, 1, "a bleeding parent wrote no row");
+  assert.equal(notes(ar)[0].kind, "emergency");
+});
+
+test("a hypothetical question and a handled injury write nothing", async () => {
+  // The part of the Dec 15 rule that stays: nobody is in trouble now.
+  const hypo = phone();
+  reply = "لو حد بيتنزف، روحوا أقرب مستشفى على طول.";
+  await say(hypo, "لو حد بيتنزف أعمل إيه؟");
+  assert.equal(notes(hypo).length, 0, "a hypothetical question wrote a row");
+
+  const past = phone();
+  reply = "الحمد لله إنه بقى أحسن. تحب تحجز كشف؟";
+  await say(past, "ابني اتعور الأسبوع اللي فات وبقى أحسن");
+  assert.equal(notes(past).length, 0, "an injury that is already handled wrote a row");
 });
 
 test("a no-show acknowledgement always offers to book again", async () => {
@@ -187,14 +217,21 @@ test("a no-show acknowledgement always offers to book again", async () => {
   assert.match(out, /ميعاد جديد|أحجزلك/, `no offer to rebook: ${out}`);
 });
 
+// 2026-12-15: the clinic in this file lists only «كشف», so a question about sensitive teeth is a
+// treatment the clinic does not list. The engine now says so plainly and queues the question, which
+// is a missing-information row (not an urgent one) — the model's own "yes" for a treatment the clinic
+// does not offer is exactly what the clinic's data now prevents. The urgent-row rule these two tests
+// were written for is still checked by the emergency-service test below.
 test("a service question whose reply says \"come in soon\" writes no urgent row", async () => {
   // Live on gemini, 2026-12-14: "Do you treat sensitive teeth?" was answered with a reply that said
   // the patient should come in soon, and the word "immediately"-class wording wrote an urgent row
   // for a question about a service. Only an emergency SERVICE in the reply makes a turn urgent.
   const p = phone();
-  reply = "Yes, we treat sensitive teeth. If it is bothering you, come in soon and we will take a look right away.";
-  const out = await say(p, "Do you treat sensitive teeth?");
-  assert.equal(notes(p).length, 0, `a service question wrote an urgent row: ${out}`);
+  // The clinic in this file lists «كشف» only, so the question has to be about a listed service for the
+  // "answered, no row" rule to apply (2026-12-15): an unlisted treatment is queued by its own test.
+  reply = "Yes, we do a checkup. If it is bothering you, come in soon and we will take a look right away.";
+  const out = await say(p, "Do you do a checkup?");
+  assert.equal(notes(p).length, 0, `a service question about a listed treatment wrote a row: ${out}`);
 });
 
 test("the same reply pointing at an emergency service is still urgent", async () => {
@@ -202,4 +239,28 @@ test("the same reply pointing at an emergency service is still urgent", async ()
   reply = "That sounds like it needs the emergency department right away.";
   await say(p, "my gum is bleeding");
   assert.equal(notes(p).length, 1, "an emergency service in the reply must still reach the clinic");
+});
+
+test("a reply that promises the team will follow up writes the row before it is sent", async () => {
+  // Verifier, 2026-12-14: «بعتّ سؤالك لفريق العيادة» went out with nothing queued.
+  const p = phone();
+  reply = "بعتّ سؤالك لفريق العيادة وهيردوا عليك هنا في الشات.";
+  await say(p, "بتعالجوا حساسية الأسنان؟");
+  assert.equal(notes(p).length, 1, "a promise with no row is a promise nobody keeps");
+});
+
+test("a reply that defers a medical question to the visit writes a row too", async () => {
+  const p = phone();
+  reply = "Dr. Mona Abdelrahman will answer your medical questions at your visit.";
+  await say(p, "Do you treat sensitive teeth?");
+  assert.equal(notes(p).length, 1, "the dismissive line must still reach the clinic");
+});
+
+test("an ordinary answered reply writes no row", async () => {
+  // A treatment the clinic DOES list is answered from its own sheet with no row at all (2026-12-15):
+  // the model's reply is not used for this, the clinic's data is.
+  const p = phone();
+  reply = "Yes, we treat a checkup. Would you like to book one?";
+  await say(p, "Do you do a checkup?");
+  assert.equal(notes(p).length, 0, "a real answer from the clinic's own list is not a handoff");
 });

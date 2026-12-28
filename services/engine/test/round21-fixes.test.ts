@@ -137,7 +137,11 @@ test("a birth year in the message still leaves the booking day end to end", asyn
   propose = { start_at: `${day}T10:00:00`, end_at: `${day}T10:20:00` };
   const reply = await say(clinic.id, phone, `عايز أحجز يوم ${dmy} ومولود 1996 مع د. النور`);
   assert.doesNotMatch(reply, /1996/, `the birth year is not the booking day: ${reply}`);
-  await say(clinic.id, phone, "أيوه");
+  // 2026-12-15: a bare yes to a list asks which time; the patient names one, then the name completes
+  // the booking on the day they asked for. The day assertion below is unchanged.
+  const askedWhich = await say(clinic.id, phone, "أيوه");
+  assert.match(askedWhich, /أنهي وقت|which time/i, `a bare yes to a list asks which time: ${askedWhich}`);
+  await say(clinic.id, phone, "الساعة 10:00");
   const named = await say(clinic.id, phone, "سارة علي");
   const rows = mine(clinic.id, phone);
   assert.equal(rows.length, 1, `the booking is written: ${named}`);

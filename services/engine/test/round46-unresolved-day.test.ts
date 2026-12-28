@@ -22,6 +22,7 @@ process.env.INTERNAL_API_TOKEN = "test-internal-token";
 import { getDbInstance, resetDbInstance } from "../src/db.js";
 import { upsertClinic, type Clinic } from "../src/db/clinic.js";
 import { createAppointment } from "../src/db/appointment.js";
+import { getConversationState } from "../src/db/conversationState.js";
 import { createApp } from "../src/server.js";
 
 const DAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
@@ -106,8 +107,26 @@ function freshPhone() {
   return `2010008100${String(seq).padStart(2, "0")}`;
 }
 
-const AR_PHRASES = ["الأسبوع الجاي", "الأسبوع اللي جاي", "آخر الأسبوع", "بعد شهر"];
-const EN_PHRASES = ["next week", "end of the week"];
+// «الأسبوع الجاي» / «الأسبوع اللي جاي» / "next week" are read now (2026-12-15, parent): the parser
+// resolves them to the same weekday next week, so they are asserted in the next test instead of here.
+// What stays unresolved is a phrase that names no single day: "end of the week", «آخر الأسبوع», and a
+// month with no day.
+const AR_PHRASES = ["آخر الأسبوع", "بعد شهر"];
+const EN_PHRASES = ["end of the week"];
+
+test("the week phrases are read as the same day next week", async () => {
+  const todayIso = today();
+  const nextWeek = new Date(Date.parse(`${todayIso}T00:00:00Z`) + 7 * 86_400_000).toISOString().slice(0, 10);
+  for (const phrase of ["الأسبوع الجاي", "الأسبوع اللي جاي", "next week"]) {
+    const phone = freshPhone();
+    await say(phone, "عايز أحجز");
+    const out = await say(phone, phrase);
+    const offered = (getConversationState(phone, clinic.id)?.context as { offeredSlots?: { day?: string } })
+      ?.offeredSlots;
+    assert.equal(offered?.day, nextWeek, `${phrase} is next week (${nextWeek}): ${JSON.stringify(offered)} / ${out}`);
+    assert.doesNotMatch(out, /أنهي يوم|Which day/i, `and the engine does not ask again: ${out}`);
+  }
+});
 
 test("a day the parser cannot resolve is asked about, not answered with today", async () => {
   for (const phrase of AR_PHRASES) {

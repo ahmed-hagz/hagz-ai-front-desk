@@ -160,7 +160,13 @@ test("a doctor on staff named الشربيني is booked, not answered as a spec
     /مفيش عندنا دكتور تخصص الشربيني/,
     `the clinic is not told it has no doctor for its own doctor: ${first}`,
   );
-  const booked = await say(clinic.id, phone, "أيوه");
+  // 2026-12-15: a bare yes to a list of times asks which one, so the patient names the time the
+  // model proposes; the booking keeps the doctor the patient named. The rest is unchanged.
+  const askedWhich = await say(clinic.id, phone, "أيوه");
+  assert.match(askedWhich, /أنهي وقت|which time/i, `a bare yes to a list asks which time: ${askedWhich}`);
+  const held = await say(clinic.id, phone, "الساعة 10:00 يوم 2026-12-20");
+  assert.match(held, /اسم حضرتك|your name/i, `the named time is held and the name asked: ${held}`);
+  const booked = await say(clinic.id, phone, "سارة علي");
   assert.match(booked, /تم حجز موعدك|booked/, `the booking is written: ${booked}`);
   const rows = mine(clinic.id, phone);
   assert.equal(rows.length, 1);
@@ -302,7 +308,11 @@ test("a schedule change mid-confirmation says so, and a real race still says tak
 
   updateClinic(clinic.id, { working_hours: { ...WORKING, thu: [["09:05", "18:00"]] } });
   // 24 December 2026 is a Thursday: moving the start to 09:05 removes the offered 09:00.
-  const moved = await say(clinic.id, phone, "أيوة");
+  // 2026-12-15: the yes over a list asks which time, so the patient names the 9:00 the engine
+  // offered — the very time the schedule change removed.
+  const askedWhich = await say(clinic.id, phone, "أيوة");
+  assert.match(askedWhich, /أنهي وقت|which time/i, `a bare yes to a list asks which time: ${askedWhich}`);
+  const moved = await say(clinic.id, phone, "الساعة 9:00");
   assert.match(moved, /المواعيد اتغيرت|times changed/, `the copy names the schedule change: ${moved}`);
   assert.doesNotMatch(moved, /اتحجز قبل رسالتك بلحظة/, `and does not blame another patient: ${moved}`);
   updateClinic(clinic.id, { working_hours: WORKING });
