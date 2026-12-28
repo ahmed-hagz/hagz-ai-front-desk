@@ -598,6 +598,19 @@ export function renderDashboardHtml(
         <!-- Live Clinic Queue Banner ("شريط دور العيادة المباشر") -->
         <div class="p-5 rounded-3xl glass-card border border-amber-300/80 dark:border-amber-500/30 bg-gradient-to-r from-amber-500/10 via-amber-100/30 to-amber-500/5 dark:from-slate-900/90 dark:via-slate-850 dark:to-slate-900/90 flex flex-wrap items-center justify-between gap-4 shadow-sm">
           <div class="flex items-center gap-6 flex-wrap">
+            ${Number(clinic.queue_mode ?? 0) === 1 ? `
+            <!-- Queue mode (2026-12-21): tickets in number order, with call-next and advance -->
+            <div class="w-full rounded-2xl border border-amber-300/70 dark:border-amber-500/40 bg-amber-50/60 dark:bg-amber-500/10 p-3">
+              <div class="flex items-center justify-between gap-2 mb-2">
+                <div class="text-xs font-black text-slate-900 dark:text-white">${isAr ? "الطابور النهاردة" : "Today's queue"} <span id="queue-avg" class="font-normal text-slate-500"></span></div>
+                <div class="flex gap-2">
+                  <button onclick="queueCallNext()" class="px-3 py-1.5 bg-amber-400 hover:bg-amber-500 text-slate-950 rounded-xl text-[11px] font-black">${isAr ? "نادي اللي بعده" : "Call next"}</button>
+                  <button onclick="queueClose()" class="px-3 py-1.5 bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200 rounded-xl text-[11px] font-bold">${isAr ? "إغلاق الطابور" : "Close queue"}</button>
+                </div>
+              </div>
+              <div id="queue-list" class="text-xs text-slate-700 dark:text-slate-300">${isAr ? "جاري التحميل..." : "Loading..."}</div>
+            </div>
+            ` : ""}
             <!-- Doctor Current Patient -->
             <div class="flex items-center gap-3">
               <div class="w-12 h-12 rounded-2xl flex items-center justify-center ${inConsultationToday ? "bg-amber-400 text-slate-950 shadow-md shadow-amber-400/30 animate-pulse" : "bg-slate-100 dark:bg-slate-800 text-slate-400"}">
@@ -1063,6 +1076,8 @@ export function renderDashboardHtml(
                 (p) => `
               <div class="flex items-center gap-3 price-item">
                 <input type="text" value="${p.service}" placeholder="${isAr ? "الخدمة" : "Service"}" class="price-srv px-4 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:border-amber-500 flex-1">
+                <input type="text" value="${p.service_en ?? ""}" placeholder="${isAr ? "الاسم بالإنجليزي (اختياري)" : "English name (optional)"}" title="${isAr ? "يُستخدم في الردود الإنجليزية فقط. لو فاضي، الرد الإنجليزي بيقول الاسم زي ما هو مسجل." : "Used in English replies only. Empty means the English reply keeps the recorded name."}" class="price-srv-en px-4 py-2.5 bg-slate-50 dark:bg-slate-900 border ${p.service_en ? "border-slate-200 dark:border-slate-700/80" : "border-amber-300 dark:border-amber-700/60"} rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:border-amber-500 flex-1">
+                ${p.service_en ? "" : `<span class="text-[10px] text-amber-600 dark:text-amber-400 font-bold whitespace-nowrap">${isAr ? "محتاج اسم إنجليزي" : "needs English name"}</span>`}
                 <input type="number" value="${p.price}" placeholder="${isAr ? "السعر" : "Price"}" class="price-val px-4 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:border-amber-500 w-32 font-mono">
                 <span class="text-xs text-slate-500 font-bold">${isAr ? "ج.م" : "EGP"}</span>
                 <button onclick="this.parentElement.remove()" class="p-2.5 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-xl transition border border-rose-200">
@@ -1152,6 +1167,14 @@ export function renderDashboardHtml(
                 <label class="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">${isAr ? "أقل مدة قبل الموعد (دقيقة)" : "Same-day cutoff (minutes)"}</label>
                 <input type="number" min="0" step="15" id="min-lead-input" value="${clinic.min_lead_minutes ?? 0}" class="w-full px-3 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:border-amber-500 font-mono">
                 <p class="text-[11px] text-slate-400 mt-1">${isAr ? "0 = يسمح بالحجز في نفس اللحظة" : "0 = allow booking right now"}</p>
+              </div>
+              <div>
+                <label class="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">${isAr ? "نظام العيادة" : "Clinic system"}</label>
+                <select id="queue-mode-select" class="w-full px-3 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:border-amber-500">
+                  <option value="0" ${Number(clinic.queue_mode ?? 0) === 0 ? "selected" : ""}>${isAr ? "مواعيد محددة" : "Fixed appointments"}</option>
+                  <option value="1" ${Number(clinic.queue_mode ?? 0) === 1 ? "selected" : ""}>${isAr ? "دور ورقم (طابور)" : "Turn number (queue)"}</option>
+                </select>
+                <p class="text-[11px] text-slate-400 mt-1">${isAr ? "في نظام الدور المريض بياخد رقم ومعاد تقريبي، ومفيش مواعيد" : "In queue mode the patient takes a number and an approximate time; there are no slots"}</p>
               </div>
               <div>
                 <label class="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">${isAr ? "أقصى حجز مقدماً (أيام)" : "Booking horizon (days)"}</label>
@@ -1735,6 +1758,57 @@ export function renderDashboardHtml(
       }
     }
 
+    async function queueLoad() {
+      const box = document.getElementById('queue-list');
+      if (!box) return;
+      const isAr = currentLang === 'ar';
+      try {
+        const res = await fetch('/api/portal/queue');
+        const data = await res.json();
+        const avg = document.getElementById('queue-avg');
+        if (avg) avg.textContent = data.average_minutes ? (isAr ? '(متوسط ' + data.average_minutes + ' دقيقة)' : '(~' + data.average_minutes + ' min each)') : (isAr ? '(مفيش متوسط لسه)' : '(no average yet)');
+        if (!data.tickets || data.tickets.length === 0) {
+          box.innerHTML = isAr ? 'مفيش حد في الطابور دلوقتي' : 'Nobody is in the queue right now';
+          return;
+        }
+        box.innerHTML = data.tickets.map(function (t) {
+          const who = t.name || t.phone || '';
+          const statusLabel = ({ waiting: isAr ? 'منتظر' : 'waiting', called: isAr ? 'اتنده' : 'called', in_service: isAr ? 'في الكشف' : 'in service' })[t.status] || t.status;
+          const meta = statusLabel + (t.ahead ? (isAr ? ' · قبله ' + t.ahead : ' · ' + t.ahead + ' ahead') : '') + (t.estimate_at ? ' · ' + t.estimate_at : '');
+          const btn = function (status, label, cls) {
+            return '<button data-id="' + t.id + '" data-status="' + status + '" class="px-2 py-1 rounded-lg text-[10px] font-bold ' + cls + '">' + label + '</button>';
+          };
+          const callBtn = t.status === 'waiting' ? btn('called', isAr ? 'نادي' : 'Call', 'bg-emerald-500 text-white') : '';
+          const startBtn = t.status === 'called' ? btn('in_service', isAr ? 'دخل' : 'Start', 'bg-amber-400 text-slate-950') : '';
+          const doneBtn = t.status === 'in_service' ? btn('done', isAr ? 'خلص' : 'Done', 'bg-slate-800 text-white') : '';
+          const dropBtn = btn('dropped', isAr ? 'شيل' : 'Drop', 'bg-rose-100 text-rose-700');
+          return '<div class="flex items-center justify-between gap-2 py-1.5 border-b border-amber-200/50 dark:border-amber-500/20 last:border-0">'
+            + '<div class="font-mono font-black text-slate-900 dark:text-white">#' + t.number + '</div>'
+            + '<div class="flex-1">' + who + ' <span class="text-[10px] text-slate-500">' + meta + '</span></div>'
+            + '<div class="flex gap-1">' + callBtn + startBtn + doneBtn + dropBtn + '</div></div>';
+        }).join('');
+        box.onclick = function (ev) {
+          const b = ev.target.closest('button[data-id]');
+          if (b) queueTicket(b.getAttribute('data-id'), b.getAttribute('data-status'));
+        };
+      } catch {
+        box.textContent = isAr ? 'تعذر تحميل الطابور' : 'Could not load the queue';
+      }
+    }
+    async function queueCallNext() {
+      await fetch('/api/portal/queue/call-next', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      queueLoad();
+    }
+    async function queueTicket(id, status) {
+      await fetch('/api/portal/queue/ticket-status', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: id, status: status }) });
+      queueLoad();
+    }
+    async function queueClose() {
+      await fetch('/api/portal/queue/close', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      queueLoad();
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', queueLoad); else queueLoad();
+
     async function updateAttendance(id, attendance_status) {
       const isAr = currentLang === 'ar';
       try {
@@ -2283,11 +2357,15 @@ export function renderDashboardHtml(
         late_notice: isAr ? 'المريض هيتأخر' : 'Running late',
         attendance: isAr ? 'حضور / تأخير' : 'Arrival / running late',
         decline: isAr ? 'المريض مش جاي' : 'Patient not coming',
+        // A patient asking for medical advice is not a turn the bot skipped (2026-12-24).
+        medical_question: isAr ? 'سؤال طبي' : 'Medical question',
+        emergency: isAr ? 'حالة طارئة' : 'Emergency',
       };
       return map[kind] || kind;
     }
 
     function notifKindClass(kind) {
+      if (kind === 'emergency') return 'bg-rose-100 text-rose-800 border-rose-300 font-semibold';
       if (kind === 'skipped') return 'bg-rose-50 text-rose-700 border-rose-200';
       if (kind === 'booking') return 'bg-emerald-50 text-emerald-700 border-emerald-200';
       if (kind === 'data_deletion_request') return 'bg-rose-50 text-rose-700 border-rose-200';
@@ -2977,6 +3055,7 @@ export function renderDashboardHtml(
       div.className = 'flex items-center gap-3 price-item';
       div.innerHTML = \`
         <input type="text" placeholder="\${isAr ? 'الخدمة' : 'Service'}" class="price-srv px-4 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:border-amber-500 flex-1">
+        <input type="text" placeholder="\${isAr ? 'الاسم بالإنجليزي (اختياري)' : 'English name (optional)'}" class="price-srv-en px-4 py-2.5 bg-slate-50 dark:bg-slate-900 border border-amber-300 dark:border-amber-700/60 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:border-amber-500 flex-1">
         <input type="number" placeholder="\${isAr ? 'السعر' : 'Price'}" class="price-val px-4 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:border-amber-500 w-32 font-mono">
         <span class="text-xs text-slate-500 font-bold">\${isAr ? 'ج.م' : 'EGP'}</span>
         <button onclick="this.parentElement.remove()" class="p-2.5 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-xl transition border border-rose-200">\${isAr ? 'حذف' : 'Delete'}</button>
@@ -3037,12 +3116,17 @@ export function renderDashboardHtml(
       const tz = document.getElementById('clinic-tz-select')?.value || undefined;
       const min_lead_minutes = Number(document.getElementById('min-lead-input')?.value ?? 0) || 0;
       const booking_horizon_days = Number(document.getElementById('horizon-input')?.value ?? 0) || 0;
+      const queue_mode = Number(document.getElementById('queue-mode-select')?.value ?? 0) || 0;
 
-      const price_list = Array.from(document.querySelectorAll('.price-item')).map(el => ({
-        service: el.querySelector('.price-srv').value.trim(),
-        price: Number(el.querySelector('.price-val').value) || 0,
-        currency: 'EGP'
-      })).filter(p => p.service);
+      const price_list = Array.from(document.querySelectorAll('.price-item')).map(el => {
+        const english = el.querySelector('.price-srv-en')?.value.trim();
+        return {
+          service: el.querySelector('.price-srv').value.trim(),
+          ...(english ? { service_en: english } : {}),
+          price: Number(el.querySelector('.price-val').value) || 0,
+          currency: 'EGP'
+        };
+      }).filter(p => p.service);
 
       const working_hours = {};
       ['sat', 'sun', 'mon', 'tue', 'wed', 'thu', 'fri'].forEach(d => {
@@ -3062,7 +3146,7 @@ export function renderDashboardHtml(
         const res = await fetch('/api/portal/clinic/settings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ clinic_id: currentClinicId, name, address, phone, doctors, price_list, working_hours, slot_minutes, breaks, holidays, tz, min_lead_minutes, booking_horizon_days })
+          body: JSON.stringify({ clinic_id: currentClinicId, name, address, phone, doctors, price_list, working_hours, slot_minutes, breaks, holidays, tz, min_lead_minutes, booking_horizon_days, queue_mode })
         });
         if (res.ok) {
           alert(isAr ? 'تم حفظ التغييرات وتحديث مواعيد العمل بنجاح' : 'Settings and working hours saved successfully');

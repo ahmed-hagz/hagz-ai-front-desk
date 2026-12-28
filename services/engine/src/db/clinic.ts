@@ -31,6 +31,8 @@ export type ClinicStatus = "pending" | "active" | "suspended";
 
 export interface Service {
   name: string;
+  /** Optional English name, used only in English replies. */
+  name_en?: string;
   description?: string;
 }
 
@@ -71,6 +73,8 @@ export interface BreakWindow {
 
 export interface PriceItem {
   service: string;
+  /** Optional English name, used only in English replies. Never machine-translated (2026-12-19). */
+  service_en?: string;
   price: number;
   currency?: string;
 }
@@ -82,6 +86,8 @@ export interface Clinic {
   address_en?: string | null;
   address: string;
   phone: string;
+  /** The owner's alert number. Empty means the clinic is not set up to be alerted. */
+  alert_phone: string;
   slug: string;
   status: ClinicStatus;
   plan: string | null;
@@ -100,6 +106,11 @@ export interface Clinic {
   min_lead_minutes: number;
   /** How many days ahead the bot may offer slots. */
   booking_horizon_days: number;
+  /**
+   * 1 when the clinic runs on turns rather than appointments (2026-12-21): the patient takes a
+   * number for the day and an approximate arrival time instead of a slot.
+   */
+  queue_mode: number;
 }
 
 export interface ClinicInput {
@@ -127,6 +138,10 @@ export interface ClinicInput {
   breaks?: BreakWindow[];
   min_lead_minutes?: number;
   booking_horizon_days?: number;
+  /** 1 = the clinic runs on turns (number + approximate arrival time), 0 = appointments. */
+  queue_mode?: number;
+  /** The owner's alert number. Optional here: it is set with setClinicAlertPhone. */
+  alert_phone?: string;
 }
 
 /** Row as stored (JSON columns still TEXT). */
@@ -151,6 +166,7 @@ type ClinicRow = {
   breaks: string;
   min_lead_minutes: number;
   booking_horizon_days: number;
+  alert_phone: string;
 };
 
 /** Raised when a slug is already taken (FR-001). */
@@ -292,6 +308,9 @@ function rowFromInput(
     breaks: JSON.stringify(input.breaks ?? []),
     min_lead_minutes: input.min_lead_minutes ?? 0,
     booking_horizon_days: input.booking_horizon_days ?? 0,
+    // The owner's alert number is set through setClinicAlertPhone, not through onboarding yet, so an
+    // upsert carries whatever is there rather than clearing it (2026-12-16).
+    alert_phone: input.alert_phone ?? "",
   };
 }
 
@@ -317,7 +336,9 @@ function parseRow(row: ClinicRow | undefined): Clinic | null {
     holidays: parseJsonArray<Holiday>(row.holidays),
     breaks: parseJsonArray<BreakWindow>(row.breaks),
     min_lead_minutes: row.min_lead_minutes ?? 0,
+    alert_phone: (row as { alert_phone?: string }).alert_phone ?? "",
     booking_horizon_days: row.booking_horizon_days ?? 0,
+    queue_mode: (row as { queue_mode?: number }).queue_mode ?? 0,
   };
 }
 
@@ -332,7 +353,19 @@ function parseJsonArray<T>(raw: string | null | undefined): T[] {
   }
 }
 
-/** Insert or replace the single clinic (id = 1). Returns the stored row. */
+/**
+ * Insert or replace the single clinic (id = 1). Returns the stored row.
+ *
+ * WARNING (2026-12-18, learned twice the hard way): this REPLACES clinic id 1. A test that needs a
+ * second clinic must not call this — it will silently rewrite the clinic every other case is using,
+ * and later cases then run against the wrong hours, the wrong doctors and the wrong prices. Insert a
+ * new tenant with createClinic instead, which assigns its own id.
+ */
+/** Set the number the owner is alerted on. Empty clears it; there is no fallback number. */
+export function setClinicAlertPhone(clinicId: number, phone: string): void {
+  getDbInstance().prepare("UPDATE clinic SET alert_phone = ? WHERE id = ?").run(String(phone ?? "").trim(), clinicId);
+}
+
 export function upsertClinic(input: ClinicInput): Clinic {
   ensureClinicId();
   const db = getDbInstance();
@@ -480,6 +513,7 @@ export function updateClinic(clinicId: number, input: Partial<ClinicInput>): Cli
     tz: "",
     min_lead_minutes: 0,
     booking_horizon_days: 0,
+    queue_mode: 0,
   };
   const json: Array<keyof ClinicInput> = [
     "working_hours",

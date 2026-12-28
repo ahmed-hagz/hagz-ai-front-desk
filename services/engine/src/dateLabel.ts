@@ -42,6 +42,11 @@ const EN_MONTHS = [
 
 export type DateLang = "ar" | "en";
 
+export function weekdayLabel(isoDay: string, lang: DateLang): string {
+  const weekday = new Date(`${isoDay}T00:00:00Z`).getUTCDay();
+  return (lang === "ar" ? AR_DAYS : EN_DAYS)[weekday] ?? "";
+}
+
 /**
  * "2026-08-08" → «السبت 8 أغسطس» / "Saturday 8 August", or «اليوم» / «بكرة» when the caller
  * supplies the clinic's current wall clock and the date is today or tomorrow. Western digits
@@ -62,8 +67,7 @@ export function dateLabel(naiveIso: string, lang: DateLang = "ar", nowNaive?: st
     }
   }
 
-  const i = d.getUTCDay();
-  const day = lang === "en" ? EN_DAYS[i] : AR_DAYS[i];
+  const day = weekdayLabel(date, lang);
   const month = lang === "en" ? EN_MONTHS[d.getUTCMonth()] : AR_MONTHS[d.getUTCMonth()];
   const label = `${day} ${d.getUTCDate()} ${month}`;
   // A date in another year prints the year (2026-12-11). «5 ديسمبر» had already passed this year, so

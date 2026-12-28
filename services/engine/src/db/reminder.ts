@@ -11,7 +11,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { getDbInstance } from "../db.js";
-import { naiveToUtc, TzResolutionError } from "@ai-front-desk/contracts";
+import { engineNowMs, naiveToUtc, TzResolutionError } from "@ai-front-desk/contracts";
 import { logger } from "../logging.js";
 import { listClinics, type Clinic } from "./clinic.js";
 import { nowNaiveInZone } from "../booking.js";
@@ -39,7 +39,9 @@ export function createRemindersForAppointment(
   appointmentId: string,
   startAt: string,
   clinic: Clinic,
-  now: Date = new Date(),
+  // The engine clock, not the wall clock: the rest of the engine runs on it (and the tests pin it),
+  // so a lead that has passed is judged against the same "now" the booking was made on.
+  now: Date = new Date(engineNowMs()),
 ): Reminder[] {
   const db = getDbInstance();
   const insert = db.prepare(
@@ -85,11 +87,12 @@ export function createRemindersForAppointment(
 /**
  * Cancel all pending reminders for an appointment (e.g. on cancellation or rescheduling).
  */
-export function cancelRemindersForAppointment(appointmentId: string): void {
+export function cancelRemindersForAppointment(appointmentId: string, clinicId?: number): void {
   const db = getDbInstance();
+  const clinicFilter = clinicId === undefined ? "" : " AND clinic_id = ?";
   db.prepare(
-    `UPDATE reminder SET status = 'superseded' WHERE appointment_id = ? AND status = 'pending'`,
-  ).run(appointmentId);
+    `UPDATE reminder SET status = 'superseded' WHERE appointment_id = ? AND status = 'pending'${clinicFilter}`,
+  ).run(appointmentId, ...(clinicId === undefined ? [] : [clinicId]));
 }
 
 /**

@@ -19,6 +19,8 @@ export type AuditAction =
   | "no_show"
   | "attendance_update"
   | "call_next_patient"
+  // Queue mode (2026-12-21): staff called the next turn in a clinic that runs on numbers.
+  | "queue_call_next"
   // A patient warning that they are late is neither a decline nor an arrival, and the front desk
   // needs to see it on the appointment's own history (2026-12-13).
   | "late_notice";

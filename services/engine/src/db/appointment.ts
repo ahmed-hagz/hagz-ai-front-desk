@@ -11,9 +11,11 @@
  * Status flow: `pending` → `confirmed` → `cancelled` (data-model.md state machine). A cancelled
  * slot is free again; a `pending`/`confirmed` one is held.
  */
+import { engineNowMs } from "@ai-front-desk/contracts";
 import { randomUUID } from "node:crypto";
 import { getDbInstance, withImmediateTransaction } from "../db.js";
 import { doctorKey } from "../doctors.js";
+import { isLidId, toE164 } from "../phoneIds.js";
 import { cleanPatientName } from "../patientName.js";
 import { AppError } from "../errors.js";
 import { ensureClinicId, type Clinic } from "./clinic.js";
@@ -220,18 +222,25 @@ export function getActiveAppointmentByPhone(
   currentTimeLocal?: string,
 ): Appointment | null {
   const db = getDbInstance();
-  const bareDigits = phone.replace(/\D/g, "");
-  const last9 = bareDigits.length >= 9 ? bareDigits.slice(-9) : (bareDigits || phone);
+
+  // The match is exact, on one key (2026-12-18). It used to be `phone = ? OR phone LIKE
+  // '%<last nine digits>%'`, so a stranger whose number shared its last nine digits was handed
+  // another patient's booking - their time, their doctor, their appointment id. Both sides are
+  // normalised to E.164 and compared as equals; a number that cannot be normalised (a `@lid`
+  // contact, a bare short number) matches nothing, because asking the patient is recoverable and
+  // discussing someone else's appointment with them is not.
+  const key = isLidId(phone) ? String(phone).trim().toLowerCase() : toE164(phone);
+  if (!key) return null;
+  const keyed = isLidId(phone) ? `LOWER(phone) = ?` : `e164(phone) = ?`;
 
   // Exclude completed or cancelled or no_show appointments
   const baseWhere = `
     WHERE clinic_id = ?
-      AND (phone = ? OR phone LIKE ? ${last9 ? "OR phone LIKE ?" : ""})
+      AND ${keyed}
       AND status IN ('pending', 'confirmed')
       AND (attendance_status IS NULL OR attendance_status NOT IN ('completed', 'cancelled', 'no_show'))
   `;
-  const params: any[] = [clinicId, phone, `%${phone}%`];
-  if (last9) params.push(`%${last9}`);
+  const params: any[] = [clinicId, key];
 
   // 1. If currentTimeLocal is provided, look for future/current appointment first (closest next)
   if (currentTimeLocal) {
@@ -340,7 +349,7 @@ function minutesBetween(from: string, to: string): number {
  * alone. The clinic is notified and the audit records the mark, so a patient who turns up late can
  * be put back to attended by the clinic's own button with both rows on the record.
  */
-export function sweepOverdueAppointments(clinicId: number, now: Date = new Date()): Appointment[] {
+export function sweepOverdueAppointments(clinicId: number, now: Date = new Date(engineNowMs())): Appointment[] {
   const db = getDbInstance();
   const clinic = db.prepare(`SELECT tz FROM clinic WHERE id = ?`).get(clinicId) as { tz?: string } | undefined;
   const nowLocal = naiveNowInClinic(clinic?.tz || "Africa/Cairo", now);
@@ -406,7 +415,7 @@ export function cancelAppointmentById(id: string): Appointment | null {
   if (!appointment) return null;
   const now = new Date().toISOString();
   db.prepare(`UPDATE appointment SET status = 'cancelled', updated_at = ? WHERE id = ?`).run(now, id);
-  cancelRemindersForAppointment(id);
+  cancelRemindersForAppointment(id, appointment.clinic_id);
   return { ...appointment, status: "cancelled", updated_at: now };
 }
 
@@ -447,7 +456,7 @@ export function rescheduleAppointmentById(
       `UPDATE appointment SET start_at = ?, end_at = ?, status = 'confirmed', updated_at = ? WHERE id = ?`,
     ).run(newStartAt, newEndAt, now, id);
 
-    cancelRemindersForAppointment(id);
+    cancelRemindersForAppointment(id, appointment.clinic_id);
     try {
       createRemindersForAppointment(id, newStartAt, clinic);
     } catch (e) {

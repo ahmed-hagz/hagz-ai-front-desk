@@ -18,7 +18,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { doctorKey } from "./doctors.js";
-import { phoneKey } from "./phoneIds.js";
+import { phoneKey, toE164 } from "./phoneIds.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 // services/engine/src → ai-front-desk root
@@ -123,6 +123,12 @@ function applyMigrations(instance: Database.Database): void {
   ensureColumn(instance, "clinic", "breaks", "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(instance, "clinic", "min_lead_minutes", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(instance, "clinic", "booking_horizon_days", "INTEGER NOT NULL DEFAULT 0");
+  // The number the clinic owner is alerted on (2026-12-16). Deliberately not defaulted to the
+  // clinic's own number: that line is the bot, so a fallback would have the bot message itself.
+  ensureColumn(instance, "clinic", "alert_phone", "TEXT NOT NULL DEFAULT ''");
+  // Queue mode (2026-12-21): 0 = appointments, 1 = the clinic gives a number and an approximate
+  // arrival time instead of fixed slots. Per clinic, default appointments.
+  ensureColumn(instance, "clinic", "queue_mode", "INTEGER NOT NULL DEFAULT 0");
   // How each reminder actually went out: free-form inside the 24h window, template outside it.
   ensureColumn(instance, "reminder", "delivery_mode", "TEXT");
   ensureColumn(instance, "reminder", "attempt_count", "INTEGER NOT NULL DEFAULT 0");
@@ -382,6 +388,11 @@ export function getDbInstance(): Database.Database {
   // (2026-12-11). Joins and lookups compare this key instead of the raw string.
   instance.function("phone_key", { deterministic: true }, (value: unknown) =>
     phoneKey(typeof value === "string" ? value : null),
+  );
+  // Appointment lookups compare patients on the E.164 form, exactly (2026-12-18): the old
+  // last-nine-digit match handed one patient another patient's booking.
+  instance.function("e164", { deterministic: true }, (value: unknown) =>
+    toE164(typeof value === "string" ? value : null),
   );
 
   // Statement cache prevents ephemeral statement destruction & V8 GC native crash on Node 22/24

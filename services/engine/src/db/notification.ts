@@ -11,6 +11,24 @@
  * made-up percentage.
  */
 import { getDbInstance } from "../db.js";
+import { isLidId, phoneKey } from "../phoneIds.js";
+
+/**
+ * One phone, one spelling (2026-12-24, parent). The same patient reached the queue as 201000180003
+ * and +201000180003, and before that as an @lid and as bare digits. Every row and every comparison
+ * uses this form: digits only, no plus, no device suffix, no international prefix, and a local
+ * Egyptian mobile (01000180003) written as the country form it is.
+ */
+export function canonicalPhone(raw: string | null | undefined): string {
+  const key = phoneKey(raw);
+  if (!key || isLidId(key)) return key;
+  let digits = key.replace(/\D/g, "");
+  if (digits.startsWith("00")) digits = digits.slice(2);
+  // Egypt: 20 + 10 digits, and the same number written 0 + 10 digits, are one number.
+  if (digits.startsWith("20") && digits.length === 12) digits = digits.slice(2);
+  if (digits.startsWith("0") && digits.length === 11) digits = digits.slice(1);
+  return digits;
+}
 
 export type NotificationKind =
   | "booking"
@@ -31,7 +49,13 @@ export type NotificationKind =
   | "data_deletion_request"
   // A patient cancelling in advance frees the slot, and the front desk has to hear that as a
   // cancellation rather than as a no-show (2026-12-13).
-  | "cancellation";
+  | "cancellation"
+  // A patient asking for medical advice («آخد مضاد حيوي؟») has a symptom, so the urgent path
+  // answers it, but the queue row says what it is instead of «skipped» (2026-12-24, parent).
+  | "medical_question"
+  // A bleeding patient cannot look like a question about opening hours in the list a receptionist
+  // scans (2026-12-24, parent). An emergency is its own kind and sorts first.
+  | "emergency";
 
 export interface ClinicNotification {
   id: number;
@@ -72,7 +96,87 @@ export function createNotification(input: {
   at?: string;
 }): number | null {
   try {
-    const info = getDbInstance()
+    const db = getDbInstance();
+    const at = input.at ?? new Date().toISOString();
+    // One patient, one spelling: the row is written under the canonical phone, so a second write for
+    // the same patient matches even when the provider spelled the number differently.
+    const phone = String(input.phone ?? "");
+    // One message, one row (2026-12-15, parent). Whatever path writes a row for an inbound message —
+    // urgent, promise, handoff, skipped, price — the clinic's queue shows that message once. A second
+    // row for the same text inside the same turn is merged into the first instead of inserted: the
+    // detail keys are added (so a later urgent marker is kept), and a later row with no reason never
+    // erases the reason the first one carried.
+    // Only the generic queue row is merged. Rows that describe a specific thing (a picture, a file,
+    // a booking) are their own events even when the wording repeats.
+    // An emergency is the row for that message, whatever else writes afterwards (2026-12-24, live:
+    // one bleeding message showed twice, once as emergency and once as a skipped row from the model's
+    // escalation tool). A skipped row for the same patient inside the window merges into it.
+    // One message, one row across spellings (2026-12-24, parent): the same number arrived as
+    // 201000180003 and +201000180003 and wrote two rows. A generic row for a patient who already has
+    // a specific one (an emergency or a medical question) merges into it, and a specific row absorbs
+    // the generic rows already written for that patient in the window.
+    const genericKinds = new Set<NotificationKind>(["skipped", "complaint", "price_question"]);
+    const specificKinds = new Set<NotificationKind>(["emergency", "medical_question"]);
+    if (phone) {
+      const since = new Date(Date.parse(at) - 2 * 60_000).toISOString();
+      const wanted = canonicalPhone(phone);
+      const recent = (db
+        .prepare(
+          `SELECT id, kind, phone FROM notification
+            WHERE clinic_id = ? AND created_at >= ?
+            ORDER BY id ASC`,
+        )
+        .all(input.clinic_id, since) as Array<{ id: number; kind: NotificationKind; phone: string | null }>)
+        .filter((row) => canonicalPhone(row.phone) === wanted);
+      if (genericKinds.has(input.kind)) {
+        const specific = recent.find((row) => specificKinds.has(row.kind));
+        if (specific) return specific.id;
+      }
+      if (specificKinds.has(input.kind)) {
+        for (const row of recent.filter((candidate) => genericKinds.has(candidate.kind))) {
+          db.prepare("DELETE FROM notification WHERE id = ?").run(row.id);
+        }
+      }
+    }
+    if ((input.kind === "skipped" || input.kind === "medical_question" || input.kind === "emergency") && phone && input.message) {
+      const since = new Date(Date.parse(at) - 2 * 60_000).toISOString();
+      const wanted = canonicalPhone(phone);
+      const prior = (db
+        .prepare(
+          `SELECT id, detail, phone FROM notification
+            WHERE clinic_id = ? AND message = ? AND created_at >= ?
+            ORDER BY id ASC`,
+        )
+        .all(input.clinic_id, input.message, since) as Array<{ id: number; detail: string | null; phone: string | null }>)
+        .find((row) => canonicalPhone(row.phone) === wanted);
+      if (prior) {
+        const before = (() => {
+          try {
+            return JSON.parse(String(prior.detail ?? "{}")) as Record<string, unknown>;
+          } catch {
+            return {} as Record<string, unknown>;
+          }
+        })();
+        const merged: Record<string, unknown> = { ...before, ...(input.detail ?? {}) };
+        if (!(input.detail as { reason?: unknown } | null | undefined)?.reason && before.reason) {
+          merged.reason = before.reason;
+        }
+        // A specific reason is never overwritten by a later generic one: the urgent and medical rows
+        // are what the queue sorts and colours by, and a promise row merging in must not relabel them
+        // (2026-12-24, test: the medicine row came back as "promise_without_row").
+        const specific = new Set(["urgent_symptom", "medical_question"]);
+        if (specific.has(String(before.reason)) && String((input.detail as { reason?: unknown } | null)?.reason) !== String(before.reason)) {
+          merged.reason = before.reason;
+        }
+        db.prepare("UPDATE notification SET detail = ?, bot_reply = COALESCE(?, bot_reply) WHERE id = ?").run(
+          Object.keys(merged).length ? JSON.stringify(merged) : null,
+          input.bot_reply ?? null,
+          prior.id,
+        );
+        return prior.id;
+      }
+    }
+    const info = db
       .prepare(
         `INSERT INTO notification (clinic_id, kind, phone, patient_name, message, bot_reply, detail, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -80,12 +184,12 @@ export function createNotification(input: {
       .run(
         input.clinic_id,
         input.kind,
-        input.phone ?? null,
+        phone || null,
         input.patient_name ?? null,
         input.message ?? null,
         input.bot_reply ?? null,
         input.detail ? JSON.stringify(input.detail) : null,
-        input.at ?? new Date().toISOString(),
+        at,
       );
     return Number(info.lastInsertRowid);
   } catch {
@@ -134,7 +238,9 @@ export function listNotifications(
   params.push(limit);
   const rows = getDbInstance()
     .prepare(
-      `SELECT * FROM notification WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC, id DESC LIMIT ?`,
+      // An emergency is the first thing a receptionist must see, whatever else came in after it.
+      `SELECT * FROM notification WHERE ${clauses.join(" AND ")}
+        ORDER BY CASE WHEN kind = 'emergency' THEN 0 ELSE 1 END, created_at DESC, id DESC LIMIT ?`,
     )
     .all(...params) as NotificationRow[];
   return rows.map(parseRow);
