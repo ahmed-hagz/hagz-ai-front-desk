@@ -174,3 +174,88 @@ export function isBareInformationDeadEnd(reply: string): boolean {
   if (unavailableInEnglish) return true;
   return /^(?:(?:sorry|unfortunately|i m sorry|i am sorry)\s+)?(?:i|we) (?:do not|don t|don t currently|currently do not|did not) (?:have|know) (?:that|this|the|any|enough|confirmed)?\s*(?:information|details|answer|data)|^(?:(?:sorry|unfortunately)\s+)?(?:i|we) (?:can t|cannot|am unable to|are unable to) (?:answer that|confirm (?:that|this|whether)|find (?:that|this) information)|^(?:(?:معلش|اسف|للاسف)\s+)?(?:(?:انا |احنا )?(?:مش عارف[ه]?|معنديش|ماعندناش|مافيش|مفيش|ما عنديش|ما عندناش)(?=\s|$)|(?:المعلومه|المعلومات|التفاصيل) (?:دي )?مش متوفره)\s*(?:المعلومه|معلومات|تفاصيل|الاجابه|المعلومات|التفاصيل|عن|بخصوص|$)(?=\s|$)/i.test(text);
 }
+
+/**
+ * Does this reply promise the patient that a person will follow up (2026-12-14, verifier)?
+ *
+ * Two shapes reached patients with nothing queued behind them: "بعتّ سؤالك لفريق العيادة" with no
+ * row, and "Dr. Mona will answer your medical questions at your visit", which defers the question
+ * instead of answering it. A promise in the text with no row is a promise nobody keeps, so the
+ * caller must write the row before this message is sent.
+ */
+/**
+ * The class, not the phrase (2026-12-15, verifier): a promise of a human is a NOTIFYING verb plus a
+ * CONTACTING verb aimed at the patient — "I have notified the dentist and they will call you back",
+ * «سأخبر الطبيب وسيتواصل معك». A list of sentences caught 2 of 12 natural phrasings; the class
+ * catches them all, and it does not fire on an ordinary answer like "you can call us and tell us
+ * your name", because the contact there is aimed at the clinic, not at the patient.
+ */
+const NOTIFY_VERB =
+  /(?:notif(?:y|ied|ying)|inform(?:ed|ing)?|tell|told|letting\s+[a-z\s]{0,15}know|let\s+[a-z\s]{0,15}know|let\s+(?:the\s+)?(?:team|clinic|doctor|dentist|staff)\s+know|arrang(?:e|ed|ing)|flag(?:ged|ging)?|pass(?:ed|ing)?|forward(?:ed|ing)?|shar(?:e|ed|ing)|messag(?:e|ed|ing)|alert(?:ed|ing)?|brief(?:ed|ing)?|ask(?:ed|ing)?|will\s+have\s+(?:one|someone|a\s+member|our|the)|someone|somebody|a\s+member\s+of|one\s+of\s+our|our\s+(?:team|staff)|the\s+(?:clinic\s+)?team|حد\s+من|واحد\s+من|سأخبر|ساخبر|اخبر|أخبر|ابلغ|أبلغ|بلّغ|بلغت|هبلّغ|هبلغ|هخبر|خبرت|هقول|قولت|وصلت|هوصل|حولت|تحويل|سجلت|هسجل|نبهت|نبّهت|كلمت)/iu;
+
+/**
+ * Contact aimed at the patient, not at the clinic.
+ *
+ * Egyptian Arabic attaches the pronoun to the verb («هيكلمك», «هيبعتلك», «هيرد عليك»), which is how a
+ * model actually writes it — a preposition after the verb was the wrong test (2026-12-15, verifier).
+ */
+const CONTACT_PATIENT =
+  /(?:call\s+you|call\s+you\s+back|get\s+back\s+to\s+you|contact\s+you|reply\s+to\s+you|reply\s+here|follow\s+up\s+with\s+you|reach\s+out\s+to\s+you|ring\s+you|phone\s+you|answer\s+you|(?:هيتواصل|يتواصل|هيتصل|يتصل|هيكلم|يكلم|هكلم|هيرد|يرد|هيجاوب|يجاوب|هيرجع|يرجع|هيبعت|يبعت|هيبلغ|هيجيب)(?:ك|ه|ها|كم|هم)?\s*(?:معاك|معك|عليك|بيك|لك)?)/iu;
+
+/**
+ * A promise with no contact verb at all: the model says the team was told, and nothing else.
+ * "I have flagged this for the team", "the dentist has been informed", «هبعت الرسالة للدكتور».
+ */
+const NOTIFY_ONLY =
+  /(?:(?:flag(?:ged)?|inform(?:ed)?|not(?:ed)?|told|pass(?:ed)?|forward(?:ed)?|shar(?:ed)?|alert(?:ed)?|brief(?:ed)?)\s+(?:this|it|that|your\s+\w+)\s*(?:on\s*)?(?:to|for|with)?\s*(?:the\s+)?(?:team|clinic|doctor|dentist|staff))|(?:the\s+(?:team|clinic|doctor|dentist|staff)\s+(?:has\s+been\s+|have\s+been\s+)?(?:informed|notified|told|alerted|flagged))|(?:هبعت\s+(?:الرسال[هة]|رسالتك|الطلب|طلبك))|(?:هحولك|هحوّلك|تحويلك)|(?:هخلي\s+حد)|(?:(?:هيتم|سيتم|يتم)\s+(?:التواصل|الاتصال)\s*(?:معاك|معك|بيك))|(?:(?:الرسال[هة]|رسالتك|طلبك)\s+(?:وصلت|وصل))|(?:هجيبلك\s+(?:رد|كلام|خبر))|(?:(?:we(?:'ll|ll|\s+(?:ll|will))|well)\s+(?:follow\s+up|get\s+back|call\s+you|contact\s+you|reply|ring\s+you))|(?:هبلغ|هنبلغ|هكلم|هكلمه)\s+(?:ال)?(?:دكتور|طبيب|فريق|عياد[هة])/iu;
+
+/**
+ * A notifying verb aimed at the team, the doctor, the clinic or the reception — sufficient on its own.
+ * The normalizer writes «ة» as «ه», so both spellings are here.
+ */
+const NOTIFY_TO_CLINIC =
+  /(?:(?:notif(?:y|ied)|inform(?:ed)?|tell|told|let\s+[a-z\s]{0,15}know|flag(?:ged)?|pass(?:ed)?|forward(?:ed)?|alert(?:ed)?|message[d]?)\s+(?:it\s+|this\s+|that\s+)?(?:to\s+|for\s+)?(?:the\s+)?(?:team|clinic|doctor|dentist|staff|reception|receptionist))|(?:let\s+(?:the\s+)?(?:team|clinic|doctor|dentist|staff)\s+know)|(?:هبعت|هبلغ|سأبلغ|سابلغ|أبلغ|ابلغ|بلغت|هخبر|سأخبر|ساخبر|أخبر|اخبر|هقول|هكلم|كلمت|حولت|هحول|هوصل|وصلت|سجلت)\s+(?:ال|لل|ل|لـ)?(?:دكتور|طبيب|فريق|عياد[هة]|استقبال|استقبال[هة])/iu;
+
+/** A sentence that promises the patient a human will come back to them. */
+export function claimsHumanFollowUp(text: string): boolean {
+  const t = normalizePriceText(String(text ?? ""));
+  if (!t) return false;
+  if (NOTIFY_VERB.test(t) && CONTACT_PATIENT.test(t)) return true;
+  if (NOTIFY_ONLY.test(t)) return true;
+  // A notifying verb aimed at the clinic is enough on its own (2026-12-15, verifier): «سأبلغ الطبيب»,
+  // «هبعت للدكتور», "I will let the team know" all tell the patient the clinic was told, and whether
+  // a contact verb happens to follow is not the patient's business.
+  if (NOTIFY_TO_CLINIC.test(t)) return true;
+  // "The doctor will call you": the subject itself is the clinic, and the contact is aimed at the
+  // patient.
+  if (/(?:the\s+)?(?:doctor|dentist|clinic|team|staff|receptionist|front\s+desk|secretary)\b/i.test(t) && CONTACT_PATIENT.test(t)) return true;
+  // The patient's own message was handed to the clinic: a promise even when no contact verb follows.
+  return /(?:تم\s*)?(?:تحويل|ارسال|إرسال|تمرير|تسجيل|تبليغ)\s*(?:سؤالك|رسالتك|طلبك|ملاحظتك)/u.test(t) ||
+    /\b(?:passed|forwarded|sent|shared)\s+(?:your\s+)?(?:question|message|request|note)\b/i.test(t);
+}
+
+export function promisesStaffFollowUp(reply: string): boolean {
+  const text = normalizePriceText(String(reply ?? ""));
+  if (!text) return false;
+  const arabic =
+    /(?:بعتّ|بعت|وصلّت|وصلت|هوصّل|هوصل|بلّغت|بلغت|سجلت|حولت)\s*(?:سؤالك|رسالتك|ملاحظتك|طلبك|كلامك)/.test(text) ||
+    /فريق\s*العياد[هة]\s*(?:هيرد|هيتواصل|هيرجع|هيبعت)/.test(text) ||
+    /هيرد\s*عليك\s*(?:حد|فريق|الدكتور|الطبيب)/.test(text) ||
+    /(?:الدكتور|الطبيب|د\.)\s*[^.؟\n]{0,40}(?:هيرد|هيجاوب|يرد)\s*(?:عليك)?\s*(?:في\s*(?:الزيارة|العيادة|وقت\s*الزيارة)|عند\s*الزيارة)/.test(text) ||
+    // The same promise the other way round, and the shapes the model actually writes (2026-12-15,
+    // verifier): «هبلغ الدكتور», «هيتواصل معاك حد من العيادة», «هنرد عليك في أقرب وقت»,
+    // «تم تحويل سؤالك للعيادة», «اسأل الدكتور في الزيارة وهيجاوبك».
+    /(?:هبلغ|هبلّغ|بلغت|بلّغت|هوصل|هوصّل|وصلت|وصلّت|حولت|هحول)\s*(?:ال)?(?:دكتور|طبيب|عيادة|فريق)/.test(text) ||
+    /(?:هيتواصل|هيتواصلوا|هيكلمك|هيكلموا|هيتصلوا|هيتصل)\s*(?:معاك|معك|بيك)/.test(text) ||
+    /(?:هنرد|هيردوا|هيرد|هنجاوب|هيجاوبوا)\s*عليك/.test(text) ||
+    /تم\s*(?:تحويل|ارسال|إرسال|تمرير)\s*(?:سؤالك|رسالتك|طلبك)/.test(text) ||
+    // normalizePriceText writes «ة» as «ه», so every word that carries one is spelled both ways.
+    /(?:في|عند)\s*(?:الزيار[هة]|العياد[هة])[^.\n]{0,40}(?:هيجاوب|هيرد|هيوضح)/.test(text);
+  const english =
+    /\b(?:passed|sent|forwarded|shared)\s+(?:your\s+)?(?:question|message|note|request)\b/i.test(text) ||
+    /\b(?:clinic\s+)?team\s+will\s+(?:reply|get\s+back|follow\s+up|contact)/i.test(text) ||
+    /\b(?:will|can)\s+answer\s+(?:your|any)\s+(?:medical\s+)?questions?\s+(?:at|during)\s+(?:your|the)\s+visit/i.test(text) ||
+    /\b(?:answer|discuss|address)\s+(?:that|this|it|your\s+questions?)\s+(?:at|during)\s+(?:your|the)\s+visit/i.test(text) ||
+    /\b(?:someone|a\s+member\s+of\s+(?:the\s+)?(?:clinic\s+)?team|a\s+colleague)\s+(?:from\s+(?:the\s+)?clinic\s+)?(?:will|is\s+going\s+to)\s+(?:contact|call|reply\s+to|get\s+back\s+to)\s+you/i.test(text);
+  return arabic || english || claimsHumanFollowUp(reply);
+}

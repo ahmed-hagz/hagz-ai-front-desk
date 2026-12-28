@@ -14,6 +14,7 @@ import {
   listMultiDayAvailableSlots,
   nowNaiveInZone,
 } from "./booking.js";
+import { engineNowMs } from "@ai-front-desk/contracts";
 import type { Clinic } from "./db/clinic.js";
 import { dateLabel } from "./dateLabel.js";
 
@@ -86,7 +87,9 @@ const AR_WEEKDAYS: Array<[RegExp, number]> = [
   [/الأحد|الاحد|يوم الأحد|sunday/i, 0],
   [/الاثنين|الاتنين|monday/i, 1],
   [/الثلاثاء|التلات|tuesday/i, 2],
-  [/الأربعاء|الاربع|wednesday/i, 3],
+  // «الأربع» is how a patient says Wednesday (2026-12-15, live Arabic: «كشف أسنان الأربع الساعة
+  // 5:30 مساءً» was read as no day at all, and the list fell back to tonight).
+  [/الأربعاء|الاربعاء|الأربع|الاربع|يوم الأربع|wednesday/i, 3],
   [/الخميس|thursday/i, 4],
   [/الجمعة|الجمعه|friday/i, 5],
   [/السبت|saturday/i, 6],
@@ -227,7 +230,7 @@ export function parseDayOfMonthAll(text: string, today: string): DayCandidate[] 
  * but the engine still has to answer it: «حجزت قبل كده يوم 20/12» is not a request to book 20
  * December, and a model proposal on that day must not be confirmed either.
  */
-export function pastReferenceDay(text: string, tz: string, now: Date = new Date()): string | null {
+export function pastReferenceDay(text: string, tz: string, now: Date = new Date(engineNowMs())): string | null {
   const t = (text ?? "").replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)));
   if (!isPastReference(t)) return null;
   const today = nowNaiveInZone(tz, now).slice(0, 10);
@@ -240,7 +243,7 @@ export function pastReferenceDay(text: string, tz: string, now: Date = new Date(
  * sentence gets a truthful answer about the stale date, instead of falling through to the model with
  * no day at all and coming back as a bare «تمام» (2026-12-11).
  */
-export function pastIsoYearDay(text: string, tz: string, now: Date = new Date()): string | null {
+export function pastIsoYearDay(text: string, tz: string, now: Date = new Date(engineNowMs())): string | null {
   const t = (text ?? "").replace(/[\u0660-\u0669]/g, (d) => String("\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669".indexOf(d)));
   const today = nowNaiveInZone(tz, now).slice(0, 10);
   const iso = /\b((?:19|20)\d{2})-(\d{2})-(\d{2})\b/.exec(t);
@@ -312,7 +315,7 @@ function yearFor(
 export function parseTargetDate(
   text: string,
   tz: string,
-  now: Date = new Date(),
+  now: Date = new Date(engineNowMs()),
 ): {
   date: string;
   explicit: boolean;
@@ -375,6 +378,11 @@ export function parseTargetDate(
   const toLatin = (v: string) => v.replace(/[٠-٩]/g, (d) => arDigits[d] ?? d);
   if (/بعد\s*أسبوعين|بعد\s*اسبوعين|in\s*two\s*weeks/i.test(t)) return { date: shift(14), explicit: true };
   if (/بعد\s*أسبوع|بعد\s*اسبوع|in\s*a\s*week/i.test(t)) return { date: shift(7), explicit: true };
+  // «الأسبوع الجاي» with no weekday named (2026-12-15): read as the same weekday next week, so the
+  // engine has a real date to offer instead of falling back to today.
+  if (/الأسبوع\s*(?:الجاي|اللي\s*جاي|اللي\s*جاى|القادم)|اسبوع\s*(?:الجاي|القادم)|next\s*week/i.test(t)) {
+    return { date: shift(7), explicit: true };
+  }
   if (/بعد\s*يومين/i.test(t)) return { date: shift(2), explicit: true };
   const relDays =
     /بعد\s*([0-9٠-٩]{1,2})\s*(?:أيام|ايام|يوم|أيام)/.exec(t) ??
@@ -553,9 +561,11 @@ export function sanitizeOfferedTimes(
   doctorName: string | null | undefined,
   userText: string,
   lang: FlowLang,
-  now: Date = new Date(),
+  now: Date = new Date(engineNowMs()),
   recentUserText = "",
   onOffer?: (info: { day: string; times: string[] }) => void,
+  currentOfferDay?: string | null,
+  currentOfferTimes?: string[] | null,
 ): string | null {
   const text = reply ?? "";
   if (!text) return null;
@@ -587,7 +597,11 @@ export function sanitizeOfferedTimes(
   const parsed =
     parseTargetDate(userText, clinic.tz || "Africa/Cairo", now) ??
     (recentUserText ? parseTargetDate(recentUserText, clinic.tz || "Africa/Cairo", now) : null);
-  let day = parsed?.date ?? today;
+  // The list a patient is choosing from stays fixed for the conversation (2026-12-15). Falling back
+  // to today when the patient's message names no day moved the offer from tomorrow to today mid
+  // conversation — turn 5 offered 2026-12-16, turn 6 offered 2026-12-15 — and the name that followed
+  // booked a time on a day the patient never chose.
+  let day = parsed?.date ?? (currentOfferDay || today);
   // When the patient names more than one day, the nearest one that can actually be booked wins
   // (2026-12-11): «5 ديسمبر أو 20 ديسمبر» kept only the year-away day and dropped the one nine days
   // out, so a yes booked next year.
@@ -597,12 +611,24 @@ export function sanitizeOfferedTimes(
       .find((d) => listAvailableSlots(d, clinic, doctorName ?? null, { now }).length > 0);
     if (bookable) day = bookable;
   }
-  if (!parsed) day = parseTargetDate(text, clinic.tz || "Africa/Cairo", now)?.date ?? today;
+  // Keep the frozen day here too (2026-12-15). This line used to fall straight back to today and undo
+  // the freeze above it, so the times were computed for today while the list still said the day the
+  // patient was choosing from: the reply said «النهاردة» and booked Wednesday.
+  if (!parsed) day = parseTargetDate(text, clinic.tz || "Africa/Cairo", now)?.date ?? (currentOfferDay || today);
 
   const validFor = (d: string) =>
     listAvailableSlots(d, clinic, doctorName ?? null, { now }).map((s) => s.start_at.slice(11, 16));
 
   let valid = validFor(day);
+  // The menu a patient is choosing from does not change under them (2026-12-15, live Arabic): the
+  // same day, the same conversation, and the evening times 6:00/6:30/7:00 were replaced by the
+  // morning times 9:00/9:30/10:00 on the next turn. While the times already offered are still free,
+  // they are the list, unless the patient asked for another part of the day.
+  if (currentOfferTimes?.length && currentOfferDay && day === currentOfferDay && !period) {
+    const stillFree = new Set(valid);
+    const kept = currentOfferTimes.filter((t) => stillFree.has(t));
+    if (kept.length) valid = kept;
+  }
   let usedDay = day;
   /** The day the patient asked for, when the offer had to move off it (2026-12-11). */
   let movedFrom: string | null = null;
@@ -625,11 +651,37 @@ export function sanitizeOfferedTimes(
   // When the day the patient asked for has nothing, the offer is rebuilt even if the model's
   // times are real for some other day: the patient has to hear about their own day first
   // (2026-12-11).
-  const statedDay = parseTargetDate(text, clinic.tz || "Africa/Cairo", now)?.date;
+  // A reply that names its own day is left alone (2026-12-15): the sentence is the bot's, and rewriting
+  // a day it already stated is how «أقرب مواعيد متاحة بكرة» became another day's list.
+  const statedDay =
+    parseTargetDate(text, clinic.tz || "Africa/Cairo", now)?.date ??
+    parseTargetDate(userText, clinic.tz || "Africa/Cairo", now)?.date;
   if (!mixedNegativeOffer && allReal && !movedFrom && (!statedDay || statedDay === usedDay) && times.every(inPeriod)) {
     // The model's own offer was real, so nothing is rewritten — but it still has to be remembered.
     // Recording only the offers the engine had to correct left the invented-slot rule blind to the
     // common case, where the model names real times itself (2026-12-10).
+    // The list is the patient's menu, and only the patient changes it (2026-12-15, verifier). A reply
+    // that prints one, two or all three of its times never rewrites it: the list stays exactly as it
+    // was until the patient names a time or a day, or the clinic's availability genuinely changes.
+    // Narrowing to the times a reply happens to mention is the whole bug in both its forms (the live
+    // runs showed ["18:00"] and then ["18:00","18:30"] against a previous list of three).
+    const patientNamesNothing =
+      extractTimes(userText).length === 0 &&
+      !parseTargetDate(userText, clinic.tz || "Africa/Cairo", now)?.date;
+    const keptList =
+      patientNamesNothing && currentOfferTimes?.length && currentOfferDay === usedDay
+        ? currentOfferTimes.filter((t) => valid.includes(t))
+        : [];
+    if (keptList.length) {
+      onOffer?.({ day: usedDay, times: keptList });
+      const printed = times.filter((t) => valid.includes(t));
+      if (printed.length < keptList.length) {
+        // The reply shows only part of the menu: show the whole menu instead.
+        const labels = keptList.map((t) => formatTime(t, lang)).join(lang === "en" ? ", " : "، ");
+        return lang === "en" ? `Which time suits you? I have ${labels}.` : `تحب أنهي وقت؟ عندي ${labels}.`;
+      }
+      return null;
+    }
     const offered = times.filter((t) => valid.includes(t)).slice(0, 3);
     if (offered.length) onOffer?.({ day: usedDay, times: offered });
     if (offered.length > 1 && !/[؟?]/.test(text)) {

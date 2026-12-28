@@ -93,7 +93,7 @@ export function normalizeArabicLetters(text: string): string {
 
 /** A patient asking to start a booking: the one thing that reopens a chat staff had taken over. */
 const FRESH_BOOKING_INTENT =
-  /^(?:(?:عاوز|عايز|عايزه|عاوزة|اريد|محتاج|محتاجه|محتاجة)\s+(?:احجز|حجز|موعد|ميعاد)|احجزلي|احجزيلي|حجز جديد|حجز موعد|موعد جديد|بدء من جديد|ابدا من جديد|من الاول\s+[^\n]{0,20}?(?:احجز|حجز|موعد|ميعاد)|new booking|book (?:an )?appointment|i (?:want|need) to book|start over)/i;
+  /(?:(?:عاوز|عايز|عايزه|عاوزة|اريد|محتاج|محتاجه|محتاجة|نفسي|ابغى|ممكن)\s+(?:\S+\s+){0,3}?(?:احجز|حجز|موعد|ميعاد)|احجزل[يى]|احجزني|حجز جديد|حجز موعد|موعد جديد|بدء من جديد|ابدا من جديد|من الاول\s+[^\n]{0,20}?(?:احجز|حجز|موعد|ميعاد)|new booking|book (?:an )?appointment|i (?:want|need) to book|start over)/i;
 
 export function isFreshBookingIntent(text: string): boolean {
   return FRESH_BOOKING_INTENT.test(normalizeArabicLetters(text).toLowerCase());
@@ -238,7 +238,7 @@ export function escalateRepeatedComplaint(
  * Only the sentence carrying the claim is removed; the offer and the question stay.
  */
 const COMPLETION_CLAIM =
-  /(?:تم\s+(?:تعديل|حجز|تأكيد|إلغاء)\s*(?:الموعد|الحجز|حجزك|موعدك)?|your\s+(?:booking|appointment)\s+(?:has been|is)\s+(?:confirmed|booked|rescheduled|cancelled))/i;
+  /(?:تم\s+(?:تعديل|حجز|تأكيد|إلغاء)\s*(?:الموعد|الحجز|حجزك|موعدك)?|حجزتلك|حجزت\s+لك|حجز\s+لك\s+موعد|your\s+(?:booking|appointment)\s+(?:has been|is)\s+(?:confirmed|booked|rescheduled|cancelled)|I(?:'ve| have)?\s+booked)/i;
 
 export function stripFalseCompletionClaim(reply: string): string | null {
   const text = (reply ?? "").trim();
@@ -303,7 +303,15 @@ export function scrubForeignPhones(
   // Compare on the last nine digits: the same number arrives with and without a country code.
   const allowedTails = allowed.map((d) => d.slice(-9));
   const found: string[] = [];
-  const text = String(reply ?? "").replace(/\+?\d[\d\s\-()]{6,}\d/g, (match) => {
+  const source = String(reply ?? "");
+  const text = source.replace(/\+?\d[\d\s\-()]{6,}\d/g, (match: string, offset: number) => {
+    // A standalone calendar date in a booking sentence is not a phone number. Do not exempt a
+    // longer numeric run or a date-looking value after a phone label.
+    if (/^\d{4}-\d{2}-\d{2}$/.test(match) && /(?:يوم|\bon|\bbook)\s+$/iu.test(source.slice(0, offset)) &&
+        !/^[\p{L}\p{N}-]/u.test(source.slice(offset + match.length))) {
+      const calendar = new Date(`${match}T00:00:00Z`);
+      if (!Number.isNaN(calendar.getTime()) && calendar.toISOString().slice(0, 10) === match) return match;
+    }
     const digits = match.replace(/\D/g, "");
     if (digits.length < 7) return match;
     const tail = digits.slice(-9);

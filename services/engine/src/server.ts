@@ -9,13 +9,16 @@ import {
   wasGlitchReply,
 } from "./handoff.js";
 import { ensureConfirmationDetails } from "./confirmation.js";
-import { stripUnbackedPromise } from "./promiseGuard.js";
+import { fixRelativeDayWords, stripUnbackedPromise, stripUnclaimedChoice } from "./promiseGuard.js";
+import { asksAboutService, serviceFromClinic } from "./serviceAnswers.js";
 import { dropRepeatedNameRequest } from "./nameGuard.js";
 import {
   haggleAsked,
   haggleReply,
   deadEndReply,
   isBareInformationDeadEnd,
+  promisesStaffFollowUp,
+  claimsHumanFollowUp,
   priceQuestionAsked,
   normalizePriceText,
   refersToClinicPhone,
@@ -24,6 +27,7 @@ import {
   unpricedServiceAsked,
 } from "./unpricedService.js";
 import { QueueOverflowError, turnQueue } from "./turnQueue.js";
+import { aheadOf, averageServiceMinutes, callNext, closeQueue, estimateClock, expireMissed, openQueue, queueNow, setTicketStatus } from "./queue.js";
 import { transcribeAudio } from "./transcription.js";
 import { createInboundLimits, INBOUND_BODY_LIMIT, mediaTooLarge } from "./inboundLimits.js";
 import {
@@ -61,6 +65,7 @@ import {
   type MessageCreated,
   DEFAULT_GATEWAY_URL,
 } from "@ai-front-desk/contracts";
+import { runModelFirstTurn, readPendingModelBooking, readModelSlotOffer } from "./modelTurn.js";
 import { askLLM, withLlmTurnBudget, formatTime12h, toEnglishClinicName, toEnglishDoctor, toEnglishService, priceFacts, currencyAr, slotPeriod, claimsBooking, takeLastLlmUsage, renderProposedSlotContext, renderOfferedSlotsContext, type LlmReply } from "./llm.js";
 import { getDbInstance } from "./db.js";
 import { getUsageToday, recordTurn } from "./db/usage.js";
@@ -87,7 +92,9 @@ export function isGreetingOnly(text: string): boolean {
 
 import { operatorMayClaimFirstRun } from "./firstRun.js";
 import { journalSkippedTurn, readSkippedTurns } from "./skipJournal.js";
-import { Conversation, type ConversationContext } from "./conversation.js";
+import { Conversation, choiceSourceFor, patientNamedThisClock, type ChosenSlot, type ConversationContext, type SlotChoiceSource } from "./conversation.js";
+import { SlotChoiceRequiredError } from "./errors.js";
+import { choiceTrace, choiceTraceTurnStart } from "./choiceTrace.js";
 import {
   listMultiDayAvailableSlots,
   listAvailableSlots,
@@ -103,6 +110,7 @@ import {
   todayInZone,
   naiveToUtc,
   detectLanguage,
+  engineNowMs,
   t,
   type SupportedLanguage,
 } from "@ai-front-desk/contracts";
@@ -158,7 +166,7 @@ import { dateLabel, dateLabelWithYear } from "./dateLabel.js";
 import { DEFAULT_DOCTOR_AR, DEFAULT_DOCTOR_EN, doctorIdFor } from "./doctors.js";
 import { cleanPatientName } from "./patientName.js";
 import { clinicServiceNames, needsServiceChoice, resolveService } from "./serviceResolve.js";
-import { isLidId, phoneKey } from "./phoneIds.js";
+import { isLidId, phoneKey, toE164 } from "./phoneIds.js";
 import {
   clearTakeoverHolding,
   getConversationState,
@@ -188,7 +196,7 @@ import {
   requestedPeriod,
 } from "./flows.js";
 import { judgeProposedSlot } from "./slotOffer.js";
-import { guardBookedThread, isBareAcknowledgement, stripDanglingName, stripPhoneNumberAsk, isConfusedPatient, stripPrematureNameAsk, isComplaint, stripBookingOffer, ensureTakenClause, stripClaimedHistory, stripTrailingBookingAsk, stripUnaskedPrice, stripUnbackedName, stripUnsolicitedClinicFacts, writePatientReply } from "./llm.js";
+import { guardBookedThread, isBareAcknowledgement, stripDanglingName, stripPhoneNumberAsk, isConfusedPatient, stripPrematureNameAsk, isComplaint, stripBookingOffer, ensureTakenClause, replaceNoSpecialistClaim, stripClaimedHistory, stripTrailingBookingAsk, stripUnaskedPrice, stripUnbackedName, stripUnsolicitedClinicFacts, writePatientReply } from "./llm.js";
 import {
   listKnowledgeBase,
   upsertKnowledgeBaseItem,
@@ -204,6 +212,7 @@ import {
   markNotificationsSeen,
   logMessage,
   messageStats,
+  canonicalPhone,
 } from "./db/notification.js";
 import {
   createUser,
@@ -266,10 +275,13 @@ const UNSUPPORTED_MESSAGE_NOTICE =
  * arrived, a person from the clinic will look at it, and the patient is never told that nobody
  * will see it.
  */
-export function mediaReviewNotice(kind: "image" | "document"): string {
+export function mediaReviewNotice(kind: "image" | "document", lang: "ar" | "en" = "ar"): string {
+  // One language, one sentence, and nothing the bot cannot know (2026-12-24, live: the reply said
+  // «وصلتني صورتك» twice, Arabic then English, claiming the bot received a picture it cannot see).
   const what = kind === "image" ? "صورتك" : "ملفك";
-  const whatEn = kind === "image" ? "Your picture" : "Your file";
-  return `وصلتني ${what}، وفريق العيادة هيشوفها ويرد عليك. لو في حاجة مستعجلة اكتبها هنا.\n\nGot ${whatEn.toLowerCase()}. The clinic team will look at it and get back to you. If something is urgent, type it here.`;
+  return lang === "en"
+    ? `Your ${kind === "image" ? "picture" : "file"} reached the clinic team, and they will look at it and reply here. If something is urgent, type it here.`
+    : `${what} وصلت لفريق العيادة، وهما هيبصوا عليها ويردوا عليك هنا. لو في حاجة مستعجلة اكتبها.`;
 }
 
 export function mediaNotice(kind: string, mime?: string | null): string {
@@ -553,6 +565,51 @@ async function commitBooking(
   if (!slot) {
     throw new Error("commitBooking called without a proposed slot");
   }
+  // Nothing is written for a time the patient never chose (2026-12-15, final acceptance). The live
+  // failure: a patient asked for 5:30, was told it was taken and shown 5:00 / 6:00 / 6:30, said
+  // "book it anyway" and then gave a name — and the engine wrote 5:00, the first of the list.
+  //
+  // The record is set in the flow, at the moment a slot becomes the patient's: they named it, or
+  // they agreed to the one time the engine had put in front of them. It is persisted with the rest
+  // of the context, so a restart, a resume or a name given on the next turn still finds it. Nothing
+  // else stands in for it — not the model's proposal, not a list, not a bare name.
+  const chosen = (ctx as { chosenSlot?: ChosenSlot }).chosenSlot;
+  // The other half of the rule: a time the patient typed themselves is theirs, even when the record
+  // was lost (a hold written before this change, a conversation resumed from an older row). Read from
+  // the patient's own messages, never from the model's.
+  const namedInPatientsWords = (() => {
+    const hhmm = String(slot.start_at).slice(11, 16);
+    // The patient's message in hand only: an older turn that happened to name the same clock time is
+    // not evidence that they chose it now, and letting history stand in for the record was a way for
+    // a model-picked time to be written (2026-12-15).
+    const said = String((ctx as { lastRaw?: string }).lastRaw ?? "");
+    return !!said && statedClockTime(said) === hhmm;
+  })();
+  choiceTrace(
+    chosen && chosen.start_at === slot.start_at
+      ? "commit-ok"
+      : namedInPatientsWords
+        ? "commit-ok"
+        : "commit-refused",
+    {
+      phone: maskPhone(phone),
+      slot: slot.start_at,
+      record: chosen?.start_at ?? null,
+      recordSource: chosen?.source ?? null,
+      namedThisTurn: namedInPatientsWords,
+      message: String((ctx as { lastRaw?: string }).lastRaw ?? ""),
+    },
+  );
+  if (!(chosen && chosen.start_at === slot.start_at) && !namedInPatientsWords) {
+    logger.warn(
+      { phone: maskPhone(phone), slot: slot.start_at, chosen: chosen?.start_at ?? null },
+      "nothing in this conversation chose that time — asking which one instead of writing",
+    );
+    throw new SlotChoiceRequiredError(
+      { start_at: slot.start_at, end_at: slot.end_at },
+      (ctx as { offeredSlots?: { day?: string; times?: string[] } }).offeredSlots ?? null,
+    );
+  }
   // A patient who already has an active appointment and names another free time is moving it, not
   // adding one (2026-12-11 round 26). This used to write a second confirmed row and then tell the
   // patient the new time was "their existing appointment" — the clinic saw two appointments for one
@@ -630,10 +687,54 @@ async function commitBooking(
   const defaultDoctor = chosenDoctor ?? clinic.doctors?.[0]?.name ?? (ctx.language === "en" ? DEFAULT_DOCTOR_EN : DEFAULT_DOCTOR_AR);
   const defaultPatient = ctx.language === "en" ? "Patient" : "مريض";
 
+  // A booking without a patient's name is not a booking (2026-12-15, verifier): the clinic's list
+  // showed «مريض» and the patient was told «تم حجز موعدك». Ask for the name instead of writing.
+  // The name may already be on the customer record from an earlier turn or visit. A booking still
+  // writes with the placeholder when nothing else is known — refusing here broke four legitimate
+  // flows, so the name ask has to happen before the commit, in the flow (open, 2026-12-15).
+  const savedName = (() => {
+    try {
+      return cleanPatientName(getCustomerByPhone(phone, clinic.id)?.name ?? null);
+    } catch {
+      return null;
+    }
+  })();
+  // A refused time is never written, whoever asks for it now (2026-12-15). The refusal already told
+  // the patient this time is not available; booking it afterwards is the engine contradicting itself.
+  const refusedList = (ctx as { refusedAt?: string[] }).refusedAt ?? [];
+  const writeClock = String(slot.start_at).slice(11, 16);
+  const namedDayHere = !!parseTargetDate(String((ctx as { lastRaw?: string }).lastRaw ?? ""), clinic.tz)?.date;
+  if (
+    refusedList.includes(slot.start_at) ||
+    // The refusal named a clock, not a date («مش هقدر أحجز 3:00 مساءً»), so writing that clock on
+    // another day contradicts the sentence the patient already read (2026-12-16). A patient who names
+    // the day themselves is choosing that day, so their words still win.
+    (!namedDayHere && refusedList.some((r) => String(r).slice(11, 16) === writeClock))
+  ) {
+    refusedBookingThisTurn.set(`${clinic.id}:${phone.replace(/@.*$/, "")}`, {
+      start_at: slot.start_at,
+      end_at: slot.end_at,
+    });
+    logger.warn({ phone }, "commitBooking refused a time this conversation already refused");
+    return;
+  }
+  const patientName = cleanPatientName(ctx.name) ?? savedName;
+  if (!patientName || patientName === "مريض" || patientName === "Patient") {
+    // A booking without a name is not a booking (2026-12-15, verifier): hold the slot, ask for the
+    // name, and let the turn's reply say so at the exit gate. The hold is written to the database
+    // here, not left to the caller: the paths that reach this point do not all persist afterwards,
+    // and a hold that only lives in memory leaves the name with nothing to complete.
+    (ctx as { awaitingNameForSlot?: boolean }).awaitingNameForSlot = true;
+    nameNeededThisTurn.add(`${clinic.id}:${phone.replace(/@.*$/, "")}`);
+    markNameOwed(phone, clinic.id, slot as { start_at: string; end_at: string });
+    logger.warn({ phone }, "commitBooking without a patient name — asking instead of writing");
+    return;
+  }
+
   const appt = createAppointment({
     clinic_id: clinic.id,
     phone,
-    name: cleanPatientName(ctx.name) ?? defaultPatient,
+    name: patientName,
     doctor_name: chosenDoctor ?? defaultDoctor,
     doctor_id: doctorIdFor(clinic.doctors, chosenDoctor ?? defaultDoctor),
     start_at: slot.start_at,
@@ -642,6 +743,15 @@ async function commitBooking(
     status: "confirmed",
     source: "whatsapp",
   });
+  // The reminders belong to the booking, not to the next boot (2026-12-24): a booking made on a
+  // server that stays up used to have none until a restart.
+  try {
+    createRemindersForAppointment(appt.id, appt.start_at, clinic);
+  } catch (err) {
+    logger.warn({ err, appointmentId: appt.id }, "reminders for a new booking could not be written");
+  }
+  // The choice has been used: a later turn in the same conversation cannot lean on it again.
+  (ctx as { chosenSlot?: ChosenSlot }).chosenSlot = undefined;
   if (ctx.name && ctx.name !== "مريض" && ctx.name !== "Patient") {
     try {
       upsertCustomer({ phone, name: cleanPatientName(ctx.name) ?? ctx.name, language: ctx.language }, clinic.id);
@@ -736,9 +846,16 @@ function requestsClinicStaff(text: string): boolean {
 
 function clinicHoursQuestion(clinic: Clinic, text: string, lang: SupportedLanguage): string | null {
   const t = normalizeArabicLetters(text);
-  if (priceQuestionAsked(t) || namesClockTime(t) || appointmentTime(t) ||
-      /حجز|موعد|ميعاد|\b(?:book|bookings?|appointment)\b/i.test(t)) return null;
-  if (!/(?:فاتحين|فاتحه|فاتحة|بتفتحوا|بتقفلوا|شغالين|مفتوح|مواعيد (?:العمل|العياده|العيادة)|ساعات العمل|\b(?:open|close|working hours|opening hours|business hours)\b)/i.test(t)) return null;
+  // The hours words are read first (2026-12-16). «فاتحين لحد الساعة كام؟» carries كام, which the
+  // price test caught, so an opening-hours question returned nothing and the turn handed it to the
+  // clinic team as an unrecorded fact. A question about the hours is about the hours, whatever
+  // number word it uses.
+  const hoursAsked = /(?:فاتحين|فاتحه|فاتحة|بتفتح|بيفتح|بتفتحوا|بيفتحوا|تفتحوا|بتقفلوا|شغالين|مفتوح|مواعيد (?:العمل|العياده|العيادة)|ساعات العمل|\b(?:open|close|closes|opening|hours|working hours|opening hours|business hours)\b)/i.test(t);
+  if (!hoursAsked) {
+    if (priceQuestionAsked(t) || namesClockTime(t) || appointmentTime(t) ||
+        /حجز|موعد|ميعاد|\b(?:book|bookings?|appointment)\b/i.test(t)) return null;
+    return null;
+  }
   const date = parseTargetDate(text, clinic.tz)?.date;
   const show = (day: string) => dayPlan(clinic, day);
   const intervals = (plan: ReturnType<typeof dayPlan>) => plan.intervals.map(([open, close]) => lang === "en"
@@ -755,7 +872,7 @@ function clinicHoursQuestion(clinic: Clinic, text: string, lang: SupportedLangua
     }
     return lang === "en" ? `On ${label}, the clinic is open ${intervals(plan)}.` : `العيادة فاتحة ${label} ${intervals(plan)}.`;
   }
-  if (!/(?:امتي|امتى|ساعات|مواعيد|\b(?:when|hours|what time)\b)/i.test(t)) return null;
+  if (!/(?:امتي|امتى|ساعات|مواعيد|لحد|كام|\b(?:when|hours|what time|till|until)\b)/i.test(t)) return null;
   const today = todayInZone(clinic.tz);
   const days = Array.from({ length: 7 }, (_, n) => new Date(Date.parse(`${today}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10));
   // One sentence, not seven lines (2026-12-13). A WhatsApp patient asking «بتفتحوا امتي؟» got a wall
@@ -896,11 +1013,16 @@ interface AppointmentSnapshot {
 
 function snapshotAppointment(phone: string, clinicId: number): AppointmentSnapshot {
   try {
+    // Exact match on the E.164 key, not a tail match (2026-12-18): the loose form here was the
+    // same defect as the one in getActiveAppointmentByPhone - a number sharing its last digits
+    // read another patient's row, and a turn could decide it had just booked when it had not.
+    const key = toE164(phone);
+    if (!key) return { id: null, status: null, start_at: null, count: 0, attendance: null };
     const rows = getDbInstance()
       .prepare(
-        "SELECT id, status, start_at, attendance_status FROM appointment WHERE clinic_id = ? AND replace(replace(replace(phone,'+',''),'@c.us',''),'@s.whatsapp.net','') LIKE ? ORDER BY created_at DESC",
+        "SELECT id, status, start_at, attendance_status FROM appointment WHERE clinic_id = ? AND e164(phone) = ? ORDER BY created_at DESC",
       )
-      .all(clinicId, `%${phone.replace(/\D/g, "")}%`) as Array<{
+      .all(clinicId, key) as Array<{
       id: string;
       status: string;
       start_at: string;
@@ -1035,7 +1157,75 @@ export function stripUnaskedDoctorRefusal(
 }
 
 /** Known facts win before the model can decide to hand a request to staff. */
-function clinicFactReply(clinic: Clinic, text: string, lang: SupportedLanguage): string | null {
+/** A coverage question, in the words patients use for it (2026-12-16). One source, two callers. */
+const COVERAGE_QUESTION =
+  /\b(?:insurance|insurer|coverage|covered|co-?pay|medical aid)\b|\bcover(?:s|ed)?\s+(?:by|under|me|it)\b|\b(?:company|insurance|medical) card\b|تامين|تغطو|تغطي|كارنيه|كرنيه|بطاقه\s*(?:التامين|الشركه|الصحيه)/i;
+
+/** A message that asks two things, split into the questions it asks (2026-12-16). */
+function factQuestionClauses(text: string): string[] {
+  return String(text ?? "")
+    .split(/\s+و(?=[\u0600-\u06FF])|\s+and\s+|[،,;؛]/i)
+    .map((clause) => clause.trim())
+    .filter((clause) => clause.length > 1);
+}
+
+/**
+ * Two questions in one message are both answered (2026-12-16, speech item 3).
+ *
+ * The handler is a chain of answerers, and each one that speaks ends the turn, so the second
+ * question in a sentence used to die at whichever answerer matched first: a price was lost behind an
+ * address, a price behind the opening hours, and a price behind a coverage handoff. This pass
+ * answers every question the message asks, in the order they were asked, and reports the parts it
+ * could not answer from the clinic's own records so the caller can raise a row for each. A part with
+ * no record carries the not-on-file line; the recorded parts are still answered.
+ *
+ * It returns null unless the message really asks two things and at least two of them have an answer,
+ * so a single question keeps the path it had.
+ */
+function composeMultiQuestion(
+  patientText: string,
+  clinic: Clinic,
+  lang: SupportedLanguage,
+): { text: string; unrecorded: string[] } | null {
+  const clauses = factQuestionClauses(patientText);
+  // A message can ask two things without a conjunction between them («الكشف بكام من غير تأمين؟»),
+  // so a single clause is still examined for every kind of fact it carries.
+  const scopes = clauses.length >= 2 ? clauses : [String(patientText ?? "")];
+  const handoff =
+    lang === "en"
+      ? "I don't have that information on file. I've passed your question to the clinic team so they can reply here."
+      : "المعلومة دي مش مسجلة عندي. بعتّ سؤالك لفريق العيادة عشان يردوا عليك هنا.";
+  const answers: string[] = [];
+  const unrecorded: string[] = [];
+  // The same fact is one line, however many ways this pass finds it (2026-12-17, live: «السبت فاتحين؟»
+  // went out twice, word for word). Opening hours are both a clinic fact and a facility subject, so
+  // the hours sentence was pushed once by clinicHoursQuestion and again by recordedFacilityAnswer and
+  // the composed reply printed it twice. A line already spoken is not spoken again.
+  const say = (line: string | null | undefined) => {
+    const text = String(line ?? "").trim();
+    if (text && !answers.includes(text)) answers.push(text);
+  };
+  for (const clause of scopes) {
+    say(priceFactReply(clinic, clause, lang));
+    say(addressFactReply(clinic, clause, lang));
+    say(clinicHoursQuestion(clinic, clause, lang));
+    for (const subject of facilitySubjectsIn(clause)) {
+      const recorded = recordedFacilityAnswer(subject, clause, clinic);
+      if (recorded) say(recorded);
+      else { unrecorded.push(subject.id); say(handoff); }
+    }
+    if (COVERAGE_QUESTION.test(normalizeArabicLetters(clause))) {
+      const recorded = matchLocalKnowledge(clause, clinic.id)?.trim();
+      if (recorded && !isBareInformationDeadEnd(recorded)) say(recorded);
+      else { unrecorded.push("insurance"); say(handoff); }
+    }
+  }
+  if (answers.length < 2) return null;
+  return { text: answers.join("\n"), unrecorded };
+}
+
+/** The price the clinic set for what the patient asked about, or null (2026-12-16). */
+function priceFactReply(clinic: Clinic, text: string, lang: SupportedLanguage): string | null {
   const t = normalizePriceText(text);
   if (priceQuestionAsked(t) && !haggleAsked(t) && !isCancelIntent(t) && !isRescheduleIntent(t)) {
     const facts = priceFacts(clinic);
@@ -1046,14 +1236,24 @@ function clinicFactReply(clinic: Clinic, text: string, lang: SupportedLanguage):
     const strongest = Math.max(0, ...recordedMatches.map(row => words(row.label).length));
     const matched = recordedMatches.filter(row => words(row.label).length === strongest && row.price !== null);
     const consult = /\b(?:checkup|check up|consultation|exam|examination)\b|كشف|استشار/;
-    const genericWords = /^(?:بكام|بكم|كام|سعر|اسعار|تكلفه|كشف|استشاره|عندكم|عندكو|عايز|اعرف|لو|سمحت|خلاص|سيبك|هو|هي|من|فضلك|how|much|is|are|a|an|the|your|you|checkup|check|up|consultation|exam|examination|cost|costs|charge|do|does|price|pricing|please|for|what)$/;
+    // The filler a patient wraps a price question in is not a different question (2026-12-16,
+    // verifier): «عايز أعرف سعر الكشف بالظبط» carried بالظبط, which was not on this list, so the
+    // whole sentence failed the generic test and the price never came out.
+    const genericWords = /^(?:بكام|بكم|كام|سعر|اسعار|تكلفه|كشف|استشاره|عندكم|عندكو|عايز|عاوز|اعرف|أعرف|لو|سمحت|خلاص|سيبك|هو|هي|من|فضلك|بالظبط|بالضبط|ظبط|اكيد|أكيد|بعد|اذنك|إذنك|how|much|is|are|a|an|the|your|you|checkup|check|up|consultation|exam|examination|cost|costs|charge|do|does|price|pricing|please|for|what|exactly|really|just|know|want|i|to)$/;
     const askingList = /(?:اسعار (?:كل |جميع )?الخدمات|قائمه الاسعار|\b(?:price list|list of prices|all prices)\b)/.test(t);
     const genericConsultation = [...input].every(w => genericWords.test(w));
     const consultRows = priced.filter(row => consult.test(normalizePriceText(row.label)));
     const recordedConsults = facts.filter(row => consult.test(normalizePriceText(row.label)));
-    const rows = strongest ? matched : askingList ? priced : genericConsultation ? consultRows : [];
+    // «الكشف بكام من غير تأمين؟» is a price question with a coverage clause in it (2026-12-16,
+    // verifier). The extra words used to fail the generic test, so the price never came out and the
+    // coverage branch answered the whole turn. A named consult word plus a price ask is the consult
+    // price, whatever else the sentence carries.
+    const rows = strongest ? matched : askingList ? priced : genericConsultation || consult.test(t) ? consultRows : [];
     if (rows.length) {
-      const genericSingle = genericConsultation && !askingList && rows.length === 1 && recordedConsults.length <= 1;
+      // The same fact reads the same way whichever sentence produced it (2026-12-16, verifier):
+      // «الكشف بكام من غير تأمين؟» used to print the price-list label and amount while the plain
+      // question printed a sentence. A single consult price is a sentence in both paths.
+      const genericSingle = (genericConsultation || consult.test(t)) && !askingList && rows.length === 1 && recordedConsults.length <= 1;
       return rows.map(row => {
         const amount = lang === "en" ? `${row.price} ${row.currency}` : `${row.price} ${currencyAr(row.currency)}`;
         const label = genericSingle ? (lang === "en" ? "The checkup is" : "الكشف بـ") : `${row.label}:`;
@@ -1063,19 +1263,172 @@ function clinicFactReply(clinic: Clinic, text: string, lang: SupportedLanguage):
     // An unrecorded price stays on the existing clinic-team path, never quote another service.
     // A question such as “how many doctors?” was not a price question to start with.
   }
+  return null;
+}
+
+/** The clinic's address, when the address is what was asked for (2026-12-16). */
+function addressFactReply(clinic: Clinic, text: string, lang: SupportedLanguage): string | null {
+  const t = normalizePriceText(text);
+  // «العنوان فين؟» puts the question word after the noun (2026-12-16): the pattern below wants it
+  // first, so the address went unanswered in a sentence that also asked the price.
+  if (/^(?:(?:وكمان|كمان|وأيضا|وايضا|also|and)\s+)?(?:(?:فين|وين|ايه)\s+)?(?:ال)?(?:عنوان|موقع)(?:\s+العياده|\s+العيادة)?(?:\s+(?:فين|وين|ايه))?\s*[؟?]?$/.test(t) &&
+      !/(?:باركينج|باركينج|parking|directions|مواصلات)/i.test(t)) {
+    const address = (lang === "en" ? clinic.address_en || clinic.address : clinic.address)?.trim();
+    if (address) return lang === "en" ? `The clinic address is ${address}.` : `العنوان: ${address}.`;
+  }
+  // Presence, not a sentence shape (2026-12-16, verifier): «كمان العنوان بتاعكم ايه؟» and "Where are
+  // you located?" name the address in ways no anchored pattern anticipated. If the message names the
+  // address and is not asking about parking or directions, the address is the answer.
+  if (/(?:^|\s)(?:ال)?(?:عنوان|موقع)(?:\s|$|[؟?])|\baddress\b|\blocated\b/i.test(t) &&
+      !/(?:باركينج|باركنج|parking|directions|مواصلات)/i.test(t)) {
+    const address = (lang === "en" ? clinic.address_en || clinic.address : clinic.address)?.trim();
+    if (address) return lang === "en" ? `The clinic address is ${address}.` : `العنوان: ${address}.`;
+  }
   if (/^(?:(?:فين|وين|ايه|ممكن|لو سمحت|عايز اعرف) )?(?:(?:عنوان|موقع)(?: العياده| العيادة)?|العياده فين|العيادة فين)|^(?:where (?:are you|is (?:the|your) clinic)|(?:what is |what s |can i get )?(?:the |your )?(?:clinic )?address|location)\b/.test(t) &&
       !/(?:باركينج|parking|directions|مواصلات)/i.test(t)) {
     const address = (lang === "en" ? clinic.address_en || clinic.address : clinic.address)?.trim();
     if (address) return lang === "en" ? `The clinic address is ${address}.` : `العنوان: ${address}.`;
   }
+  return null;
+}
+
+/**
+ * The name of the doctor, when the patient asks for it right after we named one (2026-12-17, live).
+ * «مين الدكتور اللي موجود؟» then «اقصد اسمه ايه» is one question asked twice, and the second half
+ * carries no doctor word at all, so it reached the model and came back as a time question.
+ */
+function doctorNameFollowUp(
+  clinic: Clinic,
+  text: string,
+  lastAssistant: string,
+  lang: SupportedLanguage,
+): string | null {
+  const t = normalizeArabicLetters(text);
+  const asksTheName =
+    /(?:اسمه|اسمها|اسمو|اسمع|إسمه)\s*(?:ايه|إيه|ايوه|كده)?\s*[؟?]?$/i.test(t) ||
+    /(?:اقصد|يعني|قصدى|قصدك)\s*(?:اسمه|اسمها)/i.test(t) ||
+    /\b(?:what(?:'s| is) (?:his|her|the doctor(?:'s)?) name|his name|the doctor(?:'s)? name)\b/i.test(t);
+  if (!asksTheName) return null;
+  // A pronoun with no referent is an ambiguity, not a question to answer with a guess (2026-12-17,
+  // verifier): after an address answer, «اقصد اسمه ايه» fell through to the model and the patient was
+  // offered a booking. The bot asks what «اسمه» means instead of inventing one, and never turns the
+  // question into a booking offer.
+  if (!/(?:الدكاترة عندنا|الدكاتره عندنا|Our doctors:|الدكتور المتاح|الدكتور هو|The doctor is|the doctor available)/i.test(String(lastAssistant ?? ""))) {
+    return lang === "en"
+      ? "Sorry, I'm not sure who «his name» refers to. Do you mean the doctor's name?"
+      : "معلش، مش واضح لي تقصد مين بـ«اسمه». تقصد اسم الدكتور؟";
+  }
+  const doctors = (clinic.doctors ?? []).filter((d) => d?.name?.trim());
+  if (!doctors.length) return null;
+  const named = (d: { name: string; specialty?: string | null }) =>
+    lang === "en"
+      ? d.specialty ? `${toEnglishDoctor(d.name, d.specialty ?? undefined)} (${d.specialty})` : toEnglishDoctor(d.name, d.specialty ?? undefined)
+      : d.specialty ? `${d.name} (${d.specialty})` : d.name;
+  if (doctors.length === 1) {
+    return lang === "en" ? `The doctor is ${named(doctors[0])}.` : `الدكتور هو ${named(doctors[0])}.`;
+  }
+  const names = doctors.map(named).join(lang === "en" ? ", " : "، ");
+  return lang === "en" ? `Our doctors: ${names}.` : `الدكاترة عندنا: ${names}.`;
+}
+
+/**
+ * Does the patient want to know about the clinic before booking? (2026-12-17 live)
+ *
+ * «عاوز اعرف التفاصيل عشان احجز» was answered with a slot list for the nearest Saturday: the
+ * booking verb at the end was read as the whole message, and the request for details was dropped.
+ * A patient asking what the clinic offers is asking a question, not choosing a time.
+ */
+function asksForClinicDetails(text: string): boolean {
+  const t = String(text ?? "");
+  // «امسح بياناتي» carries the same noun as a details request and belongs to the deletion flow,
+  // which has its own reply and its own row for the clinic (2026-12-17: the first version of this
+  // rule swallowed six deletion cases and answered them with the clinic's address).
+  if (isDataDeletionRequest(t)) return false;
+  const wantsToKnow =
+    /(?:عايز|عاوز|عايزة|عاوزة|محتاج|محتاجة|حابب|حابة|أريد|اريد|ممكن|ينفع)\s*(?:أعرف|اعرف|أشوف|اشوف|أشوفه|اعرفه)/.test(t) ||
+    /(?:التفاصيل|تفاصيل|معلومات|معلومة|معلومه|بيانات|\bdetails\b|\binformation\b)/i.test(t);
+  return wantsToKnow;
+}
+
+/**
+ * The clinic's own description, for a patient who asked for details rather than a time
+ * (2026-12-17 live). Only recorded facts: services with their price when one is on file, the
+ * doctor, the address, the hours. Nothing is invented, and a clinic with nothing recorded keeps
+ * the path it had.
+ */
+function clinicDetailsReply(clinic: Clinic, text: string, lang: SupportedLanguage): string | null {
+  if (!asksForClinicDetails(text)) return null;
+  // A message that names a time or a day is a booking request with an aside, not a details request.
+  if (namesClockTime(text) || namedWeekday(text) !== null) return null;
+  const norm = (v: string) => normalizeArabicLetters(v);
+  const priceOf = (name: string) => {
+    const item = (clinic.price_list ?? []).find(
+      (p) => p?.service && name && norm(p.service).includes(norm(name)),
+    );
+    return item && Number.isFinite(item.price) && item.price > 0 ? `${item.price} جنيه` : null;
+  };
+  const lines: string[] = [];
+  const services = (clinic.services ?? []).filter((s) => s?.name?.trim());
+  if (services.length) {
+    const listed = services.slice(0, 6).map((s) => {
+      const price = priceOf(s.name);
+      return price ? `${s.name} (${price})` : s.name;
+    });
+    lines.push(lang === "en" ? `Services: ${listed.join(", ")}.` : `الخدمات: ${listed.join("، ")}.`);
+  }
+  const doctors = (clinic.doctors ?? []).filter((d) => d?.name?.trim());
+  if (doctors.length) {
+    const names = doctors.map((d) =>
+      lang === "en" ? toEnglishDoctor(d.name, d.specialty) : d.specialty ? `${d.name} (${d.specialty})` : d.name,
+    );
+    lines.push(lang === "en" ? `Doctor: ${names.join(", ")}.` : `الدكتور: ${names.join("، ")}.`);
+  }
+  if (clinic.address?.trim()) {
+    lines.push(lang === "en" ? `Address: ${clinic.address}.` : `العنوان: ${clinic.address}.`);
+  }
+  const hours = clinicHoursQuestion(clinic, lang === "en" ? "working hours" : "ساعات العمل", lang);
+  if (hours) lines.push(hours);
+  if (!lines.length) return null;
+  // Only now, after the clinic has answered about itself, does the booking question make sense.
+  const offer = lang === "en" ? "Which day would you like to book?" : "تحب أحجزلك في أنهي يوم؟";
+  return `${lines.join("\n")}\n${offer}`;
+}
+
+function clinicFactReply(clinic: Clinic, text: string, lang: SupportedLanguage): string | null {
+  const t = normalizePriceText(text);
+  const price = priceFactReply(clinic, text, lang);
+  if (price) return price;
+  const address = addressFactReply(clinic, text, lang);
+  if (address) return address;
   const hours = clinicHoursQuestion(clinic, text, lang);
   if (hours) return hours;
-  if (/^(?:مين|ايه|ممكن|عايز اعرف)?\s*(?:اسماء |قائمه )?(?:الدكاتره|الدكاترة|الاطباء)(?: المتاحين| عندكم| الموجودين| مين)?$|^(?:(?:who|which|what) (?:are |do you have )?(?:your |the )?doctors|(?:can i get |please send )?(?:a |the )?(?:list of )?doctors(?: do you have)?)$/.test(t)) {
+  // A request for details, answered from the record before anything about times (2026-12-17 live).
+  const details = clinicDetailsReply(clinic, text, lang);
+  if (details) return details;
+  // Presence, not a sentence shape (2026-12-16, verifier): «مين الأطباء اللي عندكم؟» and "Who are the
+  // doctors there?" asked who the doctors are and were answered with a booking offer, because the
+  // branch wanted the sentence to end at the noun. A message that names the doctors, and is not
+  // asking to book one, gets the list.
+  // A patient asking about one doctor is asking the same question (2026-12-17, live): «مين الدكتور
+  // اللي موجود؟» named a single doctor, which the plural-only list missed, so the turn fell to the
+  // model and came back as «تحب أنهي وقت؟». The singular is matched only in a question, so a
+  // statement that mentions a doctor («الدكتور قالي») is not turned into a list.
+  const pluralDoctor = /(?:الدكاتره|الدكاترة|الاطباء|الأطباء|اطباء|أطباء|\bdoctors?\b|\bphysicians?\b)/i.test(t);
+  const singularDoctor = /(?:الدكتور|الطبيب|دكتور|طبيب|\bdoctor\b|\bphysician\b)/i.test(t);
+  const questionShaped = /[؟?]/.test(t) || /\b(?:who|which|what)\b/i.test(t) || /(?:مين|ايه|إيه|كام|اسم)/.test(t);
+  const namesDoctor = pluralDoctor || (singularDoctor && questionShaped);
+  // A message reporting someone in trouble now is never answered with the doctors list (2026-12-25,
+  // parent: "my son hit his head and needs a doctor" came back as "Our doctors: ..."). It belongs to
+  // the emergency path.
+  const emergencyReport = /(?:نازف|نزيف|بينزف|بيتنزف|بتنزف|حادثة|مغمى|إغماء|اغماء|مكسور|كسر|حرق|اتحرق|وقع|طاح|دماغه|راسه|اتعور|اتعورت|بلع|شرق|كتمة|مش قادر يتنفس|أتنفس|اتنفس|أخذ نفسي|اخد نفسي|أخد نفسي|مش قادر أخد نفس|مش قادر اخد نفس|نفسي واقف|نفسى واقف|ضيق نفس|فقد الوعي|bleeding|blood|accident|fell|fallen|fainted|unconscious|injured|burn|burned|swallowed|choking|head injury|hit (?:his|her|their) head|can't breathe|cannot breathe|trouble breathing)/iu.test(t);
+  if (namesDoctor && !emergencyReport &&
+      !/حجز|موعد|ميعاد|\b(?:book|booking|appointment|slot)\b/i.test(t)) {
     const doctors = clinic.doctors.filter(d => d?.name?.trim());
     if (!doctors.length) return null;
     const names = doctors.map(d => lang === "en" ? toEnglishDoctor(d.name, d.specialty) : d.specialty ? `${d.name} (${d.specialty})` : d.name);
     return lang === "en" ? `Our doctors: ${names.join(", ")}.` : `الدكاترة عندنا: ${names.join("، ")}.`;
   }
+
   return null;
 }
 
@@ -1092,6 +1445,9 @@ function looksLikeBookingRequest(text: string): boolean {
 function requestsBookingOpenings(text: string): boolean {
   if (namesClockTime(text) || appointmentTime(text) || isCancelIntent(text) ||
       isRescheduleIntent(text) || priceQuestionAsked(text)) return false;
+  // A request for details is a question about the clinic, not a choice of time (2026-12-17 live):
+  // «عاوز اعرف التفاصيل عشان احجز» ends in a booking verb and was answered with a slot list.
+  if (asksForClinicDetails(text) && namedWeekday(text) === null) return false;
   // A patient thinking out loud is not a booking request (2026-12-13): «انا مش عارف احجز ولا لا» was
   // answered with three times to choose from, which reads as the bot ignoring the hesitation.
   if (/(?:مش عارف|مش عارفه|مش متاكد|مش متأكد|ولا لا|محتار|محتاره|can'?t decide|not sure)/i.test(text)) return false;
@@ -1291,12 +1647,12 @@ export function missingSpecialtyMention(clinic: Clinic, text: string): string | 
 }
 
 /**
- * The slot a bare "yes" books, or null (2026-12-11).
+ * The slot a bare "yes" books, or null (2026-12-11; rewritten 2026-12-15).
  *
- * When the bot has just printed times, "أيوه" means the first of them. The turn used to go back to
- * the model, and a model that re-proposed the time it had just refused looped the patient through
- * the same refusal forever with nothing written. The engine answers it itself: the first offered
- * time that is still free, in the order it printed them.
+ * A bare yes answers ONE option. Given a list it chooses nothing: a patient who was told 5:00, 6:00
+ * and 6:30 were free, said "book it anyway" and then gave their name was written into 5:00, the
+ * first of them, a time they never picked. So the yes books an offered time only when the engine
+ * offered exactly one, and a list goes back to the patient as a question.
  */
 export function bareYesPick(
   userText: string,
@@ -1306,9 +1662,34 @@ export function bareYesPick(
 ): { start_at: string; end_at: string } | null {
   if (!isBareYes(userText)) return null;
   const day = offered?.day;
-  const first = (offered?.times ?? [])[0];
-  if (!day || !first) return null;
-  const slot = slotAt(day, first, clinic);
+  const times = offered?.times ?? [];
+  if (times.length !== 1) return null;
+  if (!day || !times[0]) return null;
+  const slot = slotAt(day, times[0], clinic);
+  return revalidateSlot(slot as any, clinic, doctorName) ? slot : null;
+}
+
+/**
+ * A bare number answering a numbered list names that time (2026-12-15).
+ *
+ * The live Arabic loop: «أيوه» → «تحب أنهي وقت؟» → «أيوه» → the same question. The engine now sends a
+ * numbered list, and a patient who answers «2» has named the second time; that is a time the patient
+ * wrote, so it is their choice.
+ */
+export function bareNumberPick(
+  userText: string,
+  offered: { day?: string; times?: string[] } | null | undefined,
+  clinic: Clinic,
+  doctorName: string | null,
+): { start_at: string; end_at: string } | null {
+  const said = normalizeArabicLetters(String(userText ?? "")).replace(/[.؟!،,]/gu, "").trim();
+  const m = /^(?:رقم\s*)?([0-9٠-٩]{1,2})$/.exec(said);
+  if (!m) return null;
+  const n = Number(String(m[1]).replace(/[٠-٩]/gu, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d))));
+  const times = offered?.times ?? [];
+  const day = offered?.day;
+  if (!day || !Number.isFinite(n) || n < 1 || n > times.length) return null;
+  const slot = slotAt(day, times[n - 1], clinic);
   return revalidateSlot(slot as any, clinic, doctorName) ? slot : null;
 }
 
@@ -1321,15 +1702,139 @@ function slotAt(day: string, time: string, clinic: Clinic): { start_at: string; 
   return { start_at: `${day}T${time}:00`, end_at: `${day}T${end}:00` };
 }
 
-export type BareYesSource = "confirmation" | "offered" | "held" | null;
+/**
+ * The question a turn asks when the patient has not chosen a time yet (2026-12-15, final acceptance).
+ *
+ * A bare yes to a list, a name, or a model's own pick of the first alternative leaves the engine
+ * with a slot and no choice behind it. Rather than write it, the turn asks which time — from the
+ * times the engine actually put on the table, or the day's real openings around the one in hand.
+ */
+function askWhichTimeReply(
+  clinic: Clinic,
+  slot: { start_at: string; end_at: string } | null | undefined,
+  offered: { day?: string; times?: string[] } | null | undefined,
+  doctorName: string | null,
+  lang: SupportedLanguage,
+  numbered = false,
+): string {
+  const day = offered?.day ?? (slot?.start_at ? String(slot.start_at).slice(0, 10) : null);
+  let times = (offered?.times ?? []).slice(0, 3);
+  if (!times.length && day) {
+    const pool = listAvailableSlots(day, clinic, doctorName ?? null);
+    const around = slot ? pool.filter((s) => s.start_at >= String(slot.start_at)) : pool;
+    times = (around.length ? around : pool).slice(0, 3).map((s) => s.start_at.slice(11, 16));
+  }
+  const labels = times
+    .map((t) => formatTime12h(`${day}T${t}:00`, lang))
+    .join(lang === "en" ? ", " : "، ");
+  if (!labels) return lang === "en" ? "Which day and time suit you?" : "تحب أنهي يوم والساعة؟";
+  // A patient who has already answered this question with a yes needs a way to answer it without
+  // writing a time (2026-12-15, live Arabic loop: «أيوه» → which time → «أيوه» → which time).
+  if (numbered) {
+    const lines = times.map((t, i) => `${i + 1}) ${formatTime12h(`${day}T${t}:00`, lang)}`).join("  ");
+    return lang === "en"
+      ? `I need one time written. Send the number: ${lines}`
+      : `محتاج وقت واحد بالظبط. اكتبلي رقم الوقت: ${lines}`;
+  }
+  return lang === "en" ? `Which time suits you? I have ${labels}.` : `تحب أنهي وقت؟ عندي ${labels}.`;
+}
+
+/** Record the time the patient chose on the context the write will read (2026-12-15). */
+function recordChoice(
+  ctx: ConversationContext | Record<string, unknown>,
+  slot: { start_at: string; end_at: string },
+  message: string,
+  source: SlotChoiceSource,
+  viaList?: { times?: string[] } | null,
+): boolean {
+  const said = String(message ?? "");
+  const before = (ctx as { chosenSlot?: ChosenSlot }).chosenSlot ?? null;
+  // The recorder takes the patient's message for this turn and refuses anything it does not say
+  // (2026-12-15). No message, no record: an empty message is a refusal, never a pass. "named" needs
+  // the message to carry that clock time; "affirmed" needs the message to be an affirmation. The
+  // model's own text is never evidence, and a caller holding a slot but no patient message is
+  // untrusted input, not a choice.
+  // A number the patient sends back answers the numbered list the engine printed, and that is the
+  // patient naming a time (2026-12-15): the position has to point at this slot, or it is not evidence.
+  const indexNamed = (() => {
+    const times = viaList?.times ?? [];
+    const m = /^(?:رقم\s*)?([0-9٠-٩]{1,2})$/.exec(
+      normalizeArabicLetters(said).replace(/[.؟!،,]/gu, "").trim(),
+    );
+    if (!m || !times.length) return false;
+    const n = Number(String(m[1]).replace(/[٠-٩]/gu, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d))));
+    return Number.isFinite(n) && n >= 1 && n <= times.length && times[n - 1] === String(slot.start_at).slice(11, 16);
+  })();
+  const namedHere = patientNamedThisClock(said, slot.start_at) || indexNamed;
+  const affirmedHere = !!(isBareYes(said) || isJustATime(said) || namesClockTime(said) || isAffirmative(said));
+  const ok = source === "named" ? namedHere : affirmedHere;
+  if (!ok || !said.trim()) {
+    choiceTrace("write-refused", {
+      slot: slot.start_at,
+      askedSource: source,
+      message: said,
+      reason: !said.trim()
+        ? "no patient message for this turn"
+        : source === "named"
+          ? "the message does not name that time"
+          : "the message is not an affirmation",
+      recordBefore: before?.start_at ?? null,
+    });
+    return false;
+  }
+  (ctx as { chosenSlot?: ChosenSlot }).chosenSlot = { start_at: slot.start_at, end_at: slot.end_at, source };
+  choiceTrace("write", {
+    slot: slot.start_at,
+    source,
+    from: indexNamed
+      ? "the number in the list the patient was shown"
+      : source === "named"
+        ? "patient's words"
+        : "affirmation of one offered time",
+    message: said,
+    recordBefore: before?.start_at ?? null,
+  });
+  return true;
+}
 
 /**
- * Which slot a bare yes commits, and where that slot came from (2026-12-11).
+ * How to label a choice the flow has just accepted: keep `named` when the patient had already named
+ * this time (the hold that survived a turn or a restart), otherwise read the message in hand.
+ */
+function choiceSourceKeeping(
+  ctx: ConversationContext | Record<string, unknown>,
+  slot: { start_at: string; end_at: string },
+  message: string,
+): SlotChoiceSource {
+  const rec = (ctx as { chosenSlot?: ChosenSlot }).chosenSlot;
+  if (rec && rec.start_at === slot.start_at) return rec.source;
+  return choiceSourceFor(message, slot);
+}
+
+export type BareYesSource = "confirmation" | "offered" | "held" | null;
+
+/** Every clock time a piece of text names, as HH:MM, in the order they appear. */
+function clockTimesIn(text: string | null | undefined): string[] {
+  const seen: string[] = [];
+  for (const m of String(text ?? "").matchAll(/(\d{1,2})\s*[:.]\s*(\d{2})/g)) {
+    const hhmm = `${String(Number(m[1])).padStart(2, "0")}:${m[2]}`;
+    if (!seen.includes(hhmm)) seen.push(hhmm);
+  }
+  return seen;
+}
+
+/**
+ * Which slot a bare yes commits, and where that slot came from (2026-12-11; rewritten 2026-12-15).
  *
  * The bot can be asking the patient about exactly one slot — "أحجزلك الأحد 20 ديسمبر الساعة 10؟" —
  * or about a list it has just printed. Those are different questions and the answer must not be
  * taken from the wrong one: preferring the last recorded list booked 13 December when the bot had
  * asked about 20 December.
+ *
+ * A bare yes chooses nothing when the question was a list (2026-12-15, final acceptance): the live
+ * failure had the bot print 5:00, 6:00 and 6:30, take "book it anyway", and write 5:00 — the first
+ * of them. So the yes books a time only when the bot's own last message named exactly one, and a
+ * list goes back to the patient as a question.
  */
 export function bareYesChoice(
   state: string,
@@ -1338,13 +1843,28 @@ export function bareYesChoice(
   clinic: Clinic,
   doctorName: string | null,
   userText: string,
+  lastBotText?: string | null,
 ): { slot: { start_at: string; end_at: string }; source: Exclude<BareYesSource, null> } | null {
   if (!isBareYes(userText)) return null;
+  const botTimes = clockTimesIn(lastBotText);
+  // The bot printed several times: the yes did not choose among them, whatever is held (2026-12-15).
+  const botPrintedAList = botTimes.length > 1;
   // Mid-flow the engine is asking about one slot — it printed it and is waiting for a yes. That
-  // is the slot a yes means, whatever else it recorded later (2026-12-11).
-  if (["confirming", "choosing_slot", "collecting_details"].includes(state) && proposedSlot?.start_at) {
+  // is the slot a yes means, whatever else it recorded later (2026-12-11). A slot is held and the
+  // bot's last message printed no list at all: the same question, answered.
+  if (!botPrintedAList && proposedSlot?.start_at) {
     const slot = { start_at: proposedSlot.start_at, end_at: proposedSlot.end_at ?? slotAt(String(proposedSlot.start_at).slice(0, 10), String(proposedSlot.start_at).slice(11, 16), clinic).end_at };
     return revalidateSlot(slot as any, clinic, doctorName) ? { slot, source: "confirmation" } : null;
+  }
+  // One time named in the bot's own last message is the one the yes means. The recorded list is only
+  // a fallback — it may be older than the question in hand.
+  if (botTimes.length === 1) {
+    const botClock = botTimes[0];
+    const day = offered?.day ?? (proposedSlot?.start_at ? String(proposedSlot.start_at).slice(0, 10) : null);
+    if (day) {
+      const slot = slotAt(day, botClock, clinic);
+      if (revalidateSlot(slot as any, clinic, doctorName)) return { slot, source: "offered" };
+    }
   }
   const fromOffers = bareYesPick(userText, offered, clinic, doctorName);
   if (fromOffers) return { slot: fromOffers, source: "offered" };
@@ -1356,6 +1876,63 @@ export function bareYesChoice(
  * written and the fields read back on resume cannot drift apart again.
  */
 function persistConversation(phone: string, clinicId: number, conversation: Conversation): void {
+  // Two invariants, enforced where every writer passes rather than in each reply path (2026-12-15,
+  // verifier's Arabic runs). Both were language bugs: the English path satisfied them by accident
+  // because its branches set the state and the day explicitly.
+  //
+  // 1. A conversation that holds a live offer list is choosing a time. The Arabic path printed lists
+  //    and stayed in "welcome", so the state machine never entered the flow: three live Arabic runs,
+  //    no booking, not one write or commit line.
+  // 2. The list a patient is choosing from keeps its day until the patient names another day or asks
+  //    what is free. It was jumping to today between turns, so the day a patient was choosing from
+  //    was not the day the engine would have written.
+  try {
+    const prev = getConversationStateAnyForm(phone, clinicId)?.context as
+      | { offeredSlots?: { day?: string; times?: string[] } }
+      | undefined;
+    const list = conversation.context.offeredSlots;
+    const said = String((conversation.context as { lastRaw?: string }).lastRaw ?? "");
+    const tz = getClinicById(clinicId)?.tz ?? "Africa/Cairo";
+    const namesDay = !!parseTargetDate(said, tz)?.date || requestsBookingOpenings(said);
+    if (
+      list?.times?.length &&
+      list.day &&
+      prev?.offeredSlots?.day &&
+      prev.offeredSlots.day !== list.day &&
+      !namesDay
+    ) {
+      conversation.context.offeredSlots = { day: prev.offeredSlots.day, times: list.times };
+      choiceTrace("offer-day-kept", {
+        where: "persist",
+        kept: prev.offeredSlots.day,
+        refused: list.day,
+        // The times, not only the day: a frozen label over times computed for another day looks
+        // right in the log and lies to the patient (2026-12-15).
+        times: conversation.context.offeredSlots?.times ?? null,
+        freeOnKept: (() => {
+          try {
+            const c = getClinicById(clinicId);
+            if (!c) return null;
+            const free = new Set(
+              listAvailableSlots(prev.offeredSlots!.day!, c, conversation.context.doctorName ?? null).map((x) =>
+                x.start_at.slice(11, 16),
+              ),
+            );
+            return (conversation.context.offeredSlots?.times ?? []).every((t) => free.has(t));
+          } catch {
+            return null;
+          }
+        })(),
+        message: said,
+      });
+    }
+    if (conversation.context.offeredSlots?.times?.length && conversation.state === "welcome") {
+      conversation.setState("choosing_slot");
+      choiceTrace("state-entered", { where: "persist", state: "choosing_slot", message: said });
+    }
+  } catch {
+    /* an invariant never breaks a turn */
+  }
   upsertConversationState(
     phone,
     {
@@ -1364,12 +1941,17 @@ function persistConversation(phone: string, clinicId: number, conversation: Conv
         name: conversation.context.name,
         doctorName: conversation.context.doctorName,
         proposedSlot: conversation.context.proposedSlot,
+        // The time the patient chose, and how (2026-12-15). Without this line the record lives only
+        // in the process: a restart, a resume, or the name given on the next turn found nothing to
+        // write and the booking the patient had made was dropped.
+        chosenSlot: conversation.context.chosenSlot,
         reason: conversation.context.reason,
         timeConfirmAsked: conversation.context.timeConfirmAsked,
         language: conversation.context.language,
         lastRefusalReason: (conversation.context as any).lastRefusalReason,
         offeredSlots: conversation.context.offeredSlots,
         awaitingNameForSlot: (conversation.context as any).awaitingNameForSlot,
+        refusedAt: (conversation.context as any).refusedAt,
         pendingRolledDate: conversation.context.pendingRolledDate,
         history: conversation.msgs ? conversation.msgs.map((m) => ({ role: m.role, content: m.content })) : [],
       },
@@ -1386,7 +1968,7 @@ function persistConversation(phone: string, clinicId: number, conversation: Conv
 export function carriedRequestDay(
   messages: Array<{ role: string; content: string }>,
   tz: string,
-  now: Date = new Date(),
+  now: Date = new Date(engineNowMs()),
 ): string | null {
   // The clock is a parameter so tests can pin it: reading the real clock here made the a05
   // negative control pass in the evening and fail after midnight (found 2026-12-10, 00:20).
@@ -1413,7 +1995,7 @@ export function detectTimeInquiry(
   lang: SupportedLanguage = "ar",
   /** The day the patient already chose earlier in this conversation ("بكرة" last turn). */
   carriedDay: string | null = null,
-  nowMs: number = Date.now(),
+  nowMs: number = engineNowMs(),
 ): string | null {
   if (!text || text.length < 2) return null;
   // Normalize Arabic-Indic digits (٠-٩) to Latin (0-9) so regex matches both natively
@@ -2037,6 +2619,10 @@ function queueMissingInformation(msg: MessageCreated, lang: SupportedLanguage): 
   // "yes" replies in one stuck conversation).
   const alreadyQueued = (() => {
     try {
+      // A row for this patient from this turn already carries the question to staff: the handoff a
+      // moment ago counts, whatever spelling of the number it stored (2026-12-20, live: the tool's
+      // row was @lid and this gate wrote a second bare-number row one second later).
+      if (hasNotificationRowFor(clinicId, msg.phone, new Date(Date.now() - 60_000).toISOString(), String(msg.msgText ?? ""))) return true;
       return !!getDbInstance()
         .prepare(
           "SELECT 1 AS one FROM notification WHERE clinic_id = ? AND phone = ? AND message = ? AND created_at >= ? LIMIT 1",
@@ -2103,14 +2689,32 @@ function splitFacilityClauses(text: string): { booking: string; facility: boolea
 /**
  * The clock time a patient wrote, as "HH:MM", or null (2026-12-13). «خليها 6 المغرب» -> "18:00".
  */
-function statedClockTime(text: string): string | null {
+/**
+ * An hour with no am/pm is ambiguous, not absent (2026-12-15, parent). «Can I book tomorrow at 5?» was
+ * answered with the morning's first three times: the engine read the bare 5 as 05:00 and then replaced
+ * it. The same message in Arabic («الساعة 5») has the same problem, so the detection lives here once
+ * for both languages and the caller asks which half of the day.
+ */
+function ambiguousHour(text: string): number | null {
+  const digits = String(text ?? "").replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)));
+  if (/(الصبح|صباح\S*|العصر|الظهر|الضهر|بالليل|بالعشية|المغرب|مساء\S*|am|pm)/i.test(digits)) return null;
+  const m = digits.match(/(\d{1,2})(?::(\d{2}))?/);
+  if (!m) return null;
+  const hour = Number(m[1]);
+  return hour >= 1 && hour <= 12 ? hour : null;
+}
+
+export function statedClockTime(text: string): string | null {
   if (!namesClockTime(text)) return null;
   const digits = String(text).replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)));
   // A time with a colon or a period word wins over a bare number: «Monday 14 December at 6:00 PM»
   // was read as 14:00, because the day of the month came first (2026-12-13 live).
   const periodWords = "(الصبح|صباح\\S*|العصر|الظهر|الضهر|بالليل|بالعشية|المغرب|مساء\\S*|am|pm)";
   const withColon = digits.match(new RegExp(`(\\d{1,2}):(\\d{2})\\s*${periodWords}?`, "i"));
-  const withPeriod = withColon ? null : digits.match(new RegExp(`(\\d{1,2})\\s*${periodWords}`, "i"));
+  // «3 بعد الضهر» is three in the afternoon, not three in the morning (2026-12-16): the period word
+  // may be preceded by «بعد», and without that the hour was read as 03:00, so the accepted time was
+  // never recorded as the patient's choice and the name turn asked for it again.
+  const withPeriod = withColon ? null : digits.match(new RegExp(`(\\d{1,2})\\s*(?:بعد\\s*)?${periodWords}`, "i"));
   const bare = withColon || withPeriod ? null : digits.match(/(\d{1,2})(?::(\d{2}))?/i);
   if (!withColon && !withPeriod && !bare) return null;
   let hour: number;
@@ -2133,6 +2737,31 @@ function statedClockTime(text: string): string | null {
   if (/الصبح|صباح|am/.test(period) && hour === 12) hour = 0;
   if (!(hour >= 0 && hour <= 23) || !(minute >= 0 && minute <= 59)) return null;
   return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+}
+
+/**
+ * The same words, made new. Used by every reply path that can return a fixed line, including the
+ * early returns that skip the main duplicate check (2026-12-14: «؟» then «.» produced the same
+ * handoff promise twice, verbatim).
+ */
+function freshLine(line: string, previous: string | undefined, lang: "ar" | "en" | string): string {
+  if (!previous || line.trim() !== String(previous).trim()) return line;
+  return lang === "en" ? `To be clear: ${line}` : `معلش، أوضح تاني: ${line}`;
+}
+
+/**
+ * Does the patient name a day? «بكرة», «الخميس», «23 ديسمبر», «2026-12-23».
+ *
+ * A booking request that names a day but no clock time must not be answered with "which day and
+ * time?" — the day is right there in the message (2026-12-14: «عايز أحجز يوم 8 ديسمبر أو 23 ديسمبر»
+ * was answered "تمام، تحب أنهي يوم والساعة؟", which named neither day).
+ */
+const NAMED_DAY = /(?:بكرة|بكره|غدا|غداً|اليوم|بعد بكرة|بعد بكره|tomorrow|today|sunday|monday|tuesday|wednesday|thursday|friday|saturday|january|february|march|april|may|june|july|august|september|october|november|december|الاحد|الاتنين|الاثنين|الثلاث|الاربع|الخميس|الجمعه|السبت|يناير|فبراير|مارس|ابريل|مايو|يونيو|يوليو|اغسطس|سبتمبر|اكتوبر|نوفمبر|ديسمبر)/iu;
+
+function namesDay(text: string): boolean {
+  const t = normalizeArabicLetters(text);
+  if (NAMED_DAY.test(t)) return true;
+  return /\d{1,2}\s*(?:\/|-)\s*\d{1,2}/.test(t);
 }
 
 /**
@@ -2188,19 +2817,53 @@ function holdAffirmedSlot(phone: string, clinicId: number, patientText: string, 
     const day = parseTargetDate(patientText, clinic.tz)?.date ?? ctx.offeredSlots?.day ?? dayFromHistory;
     if (!day) return;
     const slot = slotAt(day, clock, clinic);
+    // A time this conversation already refused is never held (2026-12-15): the hold is what a later
+    // turn books, and «مش متاح» contains «متاح», so a refusal used to hold the very time it refused.
+    if ((ctx as { refusedAt?: string[] }).refusedAt?.includes(slot.start_at)) return;
     const held = getActiveAppointmentByPhone(phone, clinicId);
     if (held && held.start_at === slot.start_at) return;
     if (!revalidateSlot(slot, clinic, ctx.doctorName ?? null)) return;
     ctx.proposedSlot = slot;
+    // The patient named this time themselves, so it is their choice (2026-12-15).
+    recordChoice(ctx, slot, patientText, "named");
     upsertConversationState(phone, { state: row.state as never, context: ctx }, clinicId);
   } catch {
     // A hold is an optimisation for the next turn, never a reason to fail this one.
   }
 }
 
+/**
+ * The line that puts a held time back to the patient (2026-12-15).
+ *
+ * A held time is not a chosen one: this line used to say «إنت طلبت 5:00 مساءً» for a time the model
+ * proposed, and a clinic reading the transcript would believe the patient picked it. It only says
+ * the patient asked for it when the record says they named it.
+ */
+function heldTimeAsk(
+  held: { start_at: string } | string,
+  lang: "ar" | "en",
+  ctx?: { chosenSlot?: ChosenSlot },
+): string {
+  const at = typeof held === "string" ? held : held.start_at;
+  const t = formatTime12h(at, lang);
+  const theirs = !!ctx?.chosenSlot && ctx.chosenSlot.start_at === at && ctx.chosenSlot.source === "named";
+  if (lang === "en") {
+    return theirs
+      ? `You asked for ${t}. Shall I confirm that time? What name shall I put on the booking?`
+      : `The nearest time I have is ${t}. Shall I book it? What name shall I put on the booking?`;
+  }
+  return theirs
+    ? `إنت طلبت ${t}. أأكدهولك؟ وأحطه باسم مين؟`
+    : `أقرب ميعاد متاح عندي ${t}. أحجزهولك؟ وأحطه باسم مين؟`;
+}
+
 /** The line the engine sends when the model itself could not answer. */
 function isTransientReply(reply: unknown, lang: "ar" | "en"): boolean {
-  return typeof reply === "string" && reply.trim() === transientReply(lang).trim();
+  if (typeof reply !== "string") return false;
+  const text = reply.trim();
+  // The honest retry line a provider glitch now answers with (2026-12-15), and the older promise
+  // line, so a model-down booking is still served whichever spelling came back.
+  return text === transientReply(lang).trim() || /حدث خطأ مؤقت|Something went wrong on my side/.test(text);
 }
 
 /**
@@ -2254,8 +2917,11 @@ async function serveBookingRequestWhileModelDown(msg: MessageCreated, reply: unk
           ...(downRow?.context ?? {}),
           name: text.trim(),
           proposedSlot: slotToBook,
-        } as never;
-        await commitBooking(msg.phone, context, downClinic);
+        } as Record<string, unknown>;
+        // The choice the flow recorded survives the failed turn with it, and it is the only ground
+        // for this write (2026-12-15): a time the patient named on an earlier turn is recorded on
+        // that turn, not here, and this branch never records one itself.
+        await commitBooking(msg.phone, context as never, downClinic);
         const appt = getActiveAppointmentByPhone(msg.phone, eventClinicId(msg));
         upsertConversationState(
           msg.phone,
@@ -2264,6 +2930,44 @@ async function serveBookingRequestWhileModelDown(msg: MessageCreated, reply: unk
         );
         const header = bookingDoneHeader(context as never, lang);
         return appt ? ensureConfirmationDetails(header, appt, downClinic, lang) : header;
+      }
+    }
+    // The patient's own words are authoritative even when the model failed (2026-12-15). A time they
+    // name that the engine had offered is held and recorded as their choice; a message that names no
+    // time holds nothing. The printed alternatives are never a source of a held time — that is how a
+    // glitched choice turn became a booking at the first alternative.
+    {
+      const clinicId = eventClinicId(msg);
+      const clinic = getClinicById(clinicId);
+      const row = getConversationState(msg.phone, clinicId);
+      const ctx = (row?.context ?? {}) as {
+        offeredSlots?: { day?: string; times?: string[] };
+        proposedSlot?: { start_at?: string; end_at?: string } | null;
+        chosenSlot?: ChosenSlot;
+        doctorName?: string | null;
+      };
+      const clock = statedClockTime(text);
+      const day = ctx.offeredSlots?.day ?? parseTargetDate(text, clinic?.tz ?? "Africa/Cairo")?.date ?? null;
+      if (clinic && clock && day && (ctx.offeredSlots?.times ?? []).includes(clock)) {
+        const slot = slotAt(day, clock, clinic);
+        if (revalidateSlot(slot, clinic, ctx.doctorName ?? null)) {
+          ctx.proposedSlot = slot;
+          recordChoice(ctx, slot, text, "named");
+          upsertConversationState(
+            msg.phone,
+            { state: (row?.state ?? "choosing_slot") as never, context: ctx as Record<string, unknown> },
+            clinicId,
+          );
+        }
+      } else if (!clock && ctx.proposedSlot?.start_at && ctx.chosenSlot?.start_at !== ctx.proposedSlot.start_at) {
+        // Nothing named, and the hold was never the patient's: drop it, so the name that follows
+        // cannot complete a time the engine picked.
+        ctx.proposedSlot = undefined;
+        upsertConversationState(
+          msg.phone,
+          { state: (row?.state ?? "choosing_slot") as never, context: ctx as Record<string, unknown> },
+          clinicId,
+        );
       }
     }
     if (!/(?:احجز|أحجز|حجز|موعد|book|appointment)/iu.test(text)) return reply;
@@ -2290,8 +2994,226 @@ async function serveBookingRequestWhileModelDown(msg: MessageCreated, reply: unk
   }
 }
 
+/**
+ * A patient who asks to book and names a time is served by the engine, whatever the model said
+ * (2026-12-14, live on 011): «عاوز احجز كشف بكره الساعه 6 المغرب فاضي المعاد ده؟» came back as
+ * "I passed your message to the clinic team" — the single most common thing a patient asks for,
+ * turned into a handoff. This holds the time and asks for the name, or, when the time is gone,
+ * offers the nearest times around it with the reason.
+ *
+ * Returns null when the message is not a booking request with a stated time, so the caller keeps
+ * whatever it was doing.
+ */
+function holdStatedTimeForBooking(msg: MessageCreated, text: string, lang: "ar" | "en"): string | null {
+  try {
+    if (!/(?:احجز|أحجز|حجز|موعد|معاد|ميعاد|book|appointment|slot)/iu.test(text)) return null;
+    const clock = statedClockTime(text);
+    if (!clock) {
+      // A booking request with no time gets a question, not three slots from a fixed list
+      // (2026-12-14: «انا عاوز احجز كشف» was answered with 9:00, 9:20 and 9:40 out of nowhere).
+      if (getActiveAppointmentByPhone(msg.phone, eventClinicId(msg))) return null;
+      // A day is stated, so "which day?" is the wrong question: let the day-resolution path answer.
+      if (namesDay(text)) return null;
+      // A time already on the table is what this request is about (2026-12-14): asking "which day
+      // and time?" after the patient said «بكرة الساعة 6» throws away what he already chose.
+      const held = (getConversationState(msg.phone, eventClinicId(msg))?.context as {
+        proposedSlot?: { start_at: string; end_at: string };
+      })?.proposedSlot;
+      if (held) {
+        return heldTimeAsk(held.start_at, lang);
+      }
+      return lang === "en"
+        ? "Sure — which day and time suit you?"
+        : "تمام، تحب أنهي يوم والساعة؟";
+    }
+    const clinicId = eventClinicId(msg);
+    const clinic = getClinicById(clinicId);
+    if (!clinic) return null;
+    if (getActiveAppointmentByPhone(msg.phone, clinicId)) return null;
+    const row = getConversationState(msg.phone, clinicId);
+    const ctx = (row?.context ?? {}) as {
+      offeredSlots?: { day: string };
+      proposedSlot?: { start_at: string; end_at: string };
+      doctorName?: string | null;
+    };
+    const day = parseTargetDate(text, clinic.tz)?.date ?? ctx.offeredSlots?.day ?? todayInZone(clinic.tz);
+    const slot = slotAt(day, clock, clinic);
+    const label = dateLabel(day, lang);
+    if (revalidateSlot(slot, clinic, ctx.doctorName ?? null)) {
+      ctx.proposedSlot = slot;
+      // A booking request that names a time is the patient choosing it (2026-12-15).
+      recordChoice(ctx, slot, text, "named");
+      upsertConversationState(
+        msg.phone,
+        { state: (row?.state ?? "choosing_slot") as never, context: ctx as Record<string, unknown> },
+        clinicId,
+      );
+      const time = formatTime12h(slot.start_at, lang);
+      return lang === "en"
+        ? `I have ${label} at ${time}. What name shall I put on the booking?`
+        : `عندي ${label} الساعة ${time}. أحطه باسم مين؟`;
+    }
+    // The time is taken or closed: say so, and offer the times nearest to it on that day — not the
+    // morning's first three, which is what a patient who asked for 6 PM was shown (2026-12-14).
+    const open = listAvailableSlots(day, clinic, ctx.doctorName ?? null);
+    const minutes = (iso: string) => Number(iso.slice(11, 13)) * 60 + Number(iso.slice(14, 16));
+    const wanted = minutes(slot.start_at);
+    const nearest = [...open]
+      .sort((a, b) => Math.abs(minutes(a.start_at) - wanted) - Math.abs(minutes(b.start_at) - wanted))
+      .slice(0, 2)
+      .sort((a, b) => a.start_at.localeCompare(b.start_at));
+    if (nearest.length === 0) {
+      return lang === "en"
+        ? `${label} has no openings left. Which other day suits you?`
+        : `${label} مفيش فيه مواعيد فاضية. تحب أنهي يوم تاني؟`;
+    }
+    const times = nearest.map((s) => formatTime12h(s.start_at, lang)).join(lang === "en" ? ", " : "، ");
+    return lang === "en"
+      ? `${label} at ${formatTime12h(slot.start_at, lang)} is not available. The nearest times I have are ${times}. Which one suits you?`
+      : `${label} الساعة ${formatTime12h(slot.start_at, lang)} مش فاضي. أقرب مواعيد عندي: ${times}. أنهي واحد يناسبك؟`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A promise of a human, made certain: a row exists for it, or the sentence does not go out.
+ *
+ * The same rule as the guard inside the turn, applied at the very end where the reply is final, so
+ * no later rewrite can slip a promise past it (2026-12-15, verifier: the English
+ * "Dr. … will answer your medical questions at your visit" escaped about one run in eleven).
+ */
+/**
+ * Does a notification row exist for this patient since `sinceIso`? The same patient can be stored as
+ * «1234» or «1234@lid» depending on which path wrote the row, so both spellings are matched: a false
+ * "promised without a row" next to a row that does exist teaches staff to ignore the queue
+ * (2026-12-20, live: row 1 @lid, row 2 bare, one second apart).
+ */
+function hasNotificationRowFor(
+  clinicId: number,
+  phone: string | undefined,
+  sinceIso: string,
+  message?: string,
+): boolean {
+  const raw = String(phone ?? "");
+  const bare = raw.replace(/@.*$/, "");
+  if (!bare) return false;
+  const withDomain = raw.includes("@") ? raw : `${bare}@lid`;
+  const sameMessage = message === undefined ? "" : " AND message = ?";
+  const params: unknown[] = [clinicId, sinceIso, bare, withDomain, bare];
+  if (message !== undefined) params.push(message.slice(0, 500));
+  const row = getDbInstance()
+    .prepare(`SELECT 1 AS one FROM notification WHERE clinic_id = ? AND created_at >= ? AND (phone = ? OR phone = ? OR replace(phone, '@lid', '') = ?)${sameMessage} LIMIT 1`)
+    .get(...(params as never[]));
+  return Boolean(row);
+}
+
+export function backPromiseWithRow(
+  reply: string,
+  msg: { phone?: string },
+  clinicId: number,
+  patientText: string,
+): string {
+  const phoneKey = String(msg.phone ?? "").replace(/@.*$/, "");
+  try {
+    const already = hasNotificationRowFor(clinicId, msg.phone, new Date(Date.now() - 60_000).toISOString());
+    if (!already) {
+      const written = createNotification({
+        clinic_id: clinicId,
+        kind: "skipped",
+        phone: phoneKey,
+        patient_name: null,
+        message: String(patientText).slice(0, 500),
+        bot_reply: reply,
+        detail: { reason: "promise_without_row" },
+      });
+      if (written === null) throw new Error("notification row was not written");
+      logger.info({ phone: maskPhone(phoneKey), clinic_id: clinicId }, "reply promised a staff follow-up — row written at the last gate");
+    }
+    return reply;
+  } catch (err) {
+    logger.warn({ err, phone: maskPhone(phoneKey), clinic_id: clinicId }, "could not back a staff-follow-up promise with a row — the promise is not sent");
+    return /[\u0600-\u06FF]/.test(reply)
+      ? "معلش، مقدرتش أوصل سؤالك لفريق العيادة دلوقتي. تحب أحاول تاني؟"
+      : "Sorry — I couldn't reach the clinic team just now. Would you like me to try again?";
+  }
+}
+
+/**
+ * Is this message asking to book? The same test the rest of the engine uses — a booking verb, or the
+ * explicit "I want to book" shapes — never a bare name, a «؟» or a «.» (2026-12-14, parent).
+ */
+function isBookingRequestText(text: string): boolean {
+  return /(?:احجز|أحجز|حجز|موعد|ميعاد|book|appointment|slot)/iu.test(text ?? "") || isFreshBookingIntent(text ?? "");
+}
+
+/** Chats whose turn tried to book without a name: the exit gate asks for it instead (2026-12-15). */
+const nameNeededThisTurn = new Set<string>();
+
+/**
+ * Record a time this conversation told the patient is not available (2026-12-15, parent).
+ *
+ * The refusal is decided here, in the engine, so it is recorded here rather than read back out of
+ * the reply text. Once refused, the time is never held and never booked for the rest of the
+ * conversation: the bot told the patient it is not available, and booking it afterwards is the
+ * engine contradicting itself on the next turn.
+ */
+function noteRefusedSlot(conversation: Conversation | undefined, slot: { start_at?: string } | undefined): void {
+  try {
+    const at = slot?.start_at;
+    if (!at || !conversation) return;
+    const ctx = conversation.context as { refusedAt?: string[]; proposedSlot?: unknown };
+    const seen = Array.isArray(ctx.refusedAt) ? ctx.refusedAt : [];
+    ctx.refusedAt = [...new Set([...seen, String(at)])].slice(-20);
+    if ((ctx.proposedSlot as { start_at?: string } | undefined)?.start_at === at) ctx.proposedSlot = undefined;
+  } catch {}
+}
+
+/** Chats whose turn tried to write a time this conversation already refused: the exit gate says so. */
+const refusedBookingThisTurn = new Map<string, { start_at: string; end_at: string }>();
+
+/**
+ * Record that this chat owes a name before the held time can be booked (2026-12-15).
+ *
+ * The hold has to survive the turn: every path that reaches a commit without a name ends here, and
+ * not all of them persist the conversation afterwards, so the slot and the question are written to
+ * the database here. Without this the patient is asked for a name the engine has nothing to attach.
+ */
+function markNameOwed(phone: string, clinicId: number, slot: { start_at: string; end_at: string }): void {
+  try {
+    // The turn's own conversation object is usually still in the session map, and the next turn
+    // loads from there, not from the row: a hold written only to the database is a hold the name
+    // turn never sees (2026-12-15 — the English name turn found nothing owed and booked nothing).
+    for (const key of [sessionKey(clinicId, phone), sessionKey(clinicId, phone.replace(/@.*$/, ""))]) {
+      const live = sessions.get(key);
+      if (!live) continue;
+      const liveCtx = live.context as Record<string, unknown>;
+      liveCtx.proposedSlot = slot;
+      liveCtx.awaitingNameForSlot = true;
+      liveCtx.nameAskCount = 0;
+    }
+    const row = getConversationStateAnyForm(phone, clinicId);
+    const context = { ...(row?.context ?? {}) } as Record<string, unknown>;
+    context.proposedSlot = slot;
+    context.awaitingNameForSlot = true;
+    context.nameAskCount = 0;
+    upsertConversationState(
+      phone,
+      { state: (row?.state ?? "collecting_details") as never, context },
+      clinicId,
+    );
+  } catch (err) {
+    logger.warn({ err: (err as Error)?.message }, "could not record that this chat owes a name");
+  }
+}
+
+/** The last line each chat actually received, so the same sentence never arrives twice in a row. */
+const lastSentLine = new Map<string, string>();
+
 /** The lines that promise a person will reply — the point at which a chat is handed to staff. */
-const HANDOFF_PROMISE = /فريق العيادة|clinic team|passed (?:your|this) (?:question|message)|someone will reply|هيرد عليك حد/i;
+const HANDOFF_PROMISE_TEXT = /فريق العيادة|clinic team|passed (?:your|this) (?:question|message)|someone will reply|هيرد عليك حد/i;
+/** The class, not the phrase list (2026-12-15): a notifying verb plus contact aimed at the patient. */
+const HANDOFF_PROMISE = { test: (text: string): boolean => HANDOFF_PROMISE_TEXT.test(text) || claimsHumanFollowUp(text) };
 
 /** A chat that has promised a human is inert: the held time and the name question are released,
  *  so nothing the patient types next can complete a booking behind the promise (2026-12-13). */
@@ -2316,8 +3238,9 @@ function markHandedOff(phone: string, clinicId: number): void {
   } catch {}
 }
 
-async function handleTextMessage(msg: MessageCreated): Promise<string> {
-  const meta: { silentReason?: "takeover" | "skipped" } = {};
+type TextTurnMeta = { silentReason?: "takeover" | "skipped"; catalogPriceReply?: true; engineAuthored?: true };
+
+async function handleTextMessage(msg: MessageCreated, meta: TextTurnMeta = {}): Promise<string> {
   // Taken before the turn so the facility gate can ask the database what this turn actually did,
   // instead of reading it out of the reply text (2026-12-13).
   const apptBeforeGate = snapshotAppointment(msg.phone, eventClinicId(msg));
@@ -2329,14 +3252,64 @@ async function handleTextMessage(msg: MessageCreated): Promise<string> {
   // (2026-12-13: a provider that drops the connection rather than returning a status leaves the turn
   // with nothing, and a patient who named a time lost the booking).
   let reply: string;
+  // The slot the patient already chose, read before the turn can change anything: a ladder of other
+  // openings later in the turn must not replace it (2026-12-15).
+  // What the record holds at the START of the turn, before anything can be written: a hold or a choice
+  // left behind two turns ago is exactly what the name turn would then write.
+  try {
+    const entryCtx = (getConversationStateAnyForm(msg.phone, eventClinicId(msg))?.context ?? {}) as {
+      chosenSlot?: ChosenSlot;
+      proposedSlot?: { start_at?: string };
+      offeredSlots?: { day?: string; times?: string[] };
+    };
+    choiceTraceTurnStart({
+      phone: maskPhone(msg.phone),
+      clinic: eventClinicId(msg),
+      state: getConversationStateAnyForm(msg.phone, eventClinicId(msg))?.state ?? null,
+      record: entryCtx.chosenSlot?.start_at ?? null,
+      recordSource: entryCtx.chosenSlot?.source ?? null,
+      held: entryCtx.proposedSlot?.start_at ?? null,
+      offered: entryCtx.offeredSlots?.times ?? null,
+      offeredDay: entryCtx.offeredSlots?.day ?? null,
+      message: String(msg.msgText ?? ""),
+    });
+  } catch {
+    /* a trace never breaks a turn */
+  }
+  const heldAtEntry = (getConversationStateAnyForm(msg.phone, eventClinicId(msg))?.context as {
+    proposedSlot?: { start_at: string; end_at: string };
+  } | undefined)?.proposedSlot;
   try {
     reply = await withLlmTurnBudget(() => handleTextMessageInner(msgForInner, meta));
   } catch (err) {
-    logger.warn({ err: (err as Error)?.message }, "the turn threw — answering with the handoff line");
-    reply = transientReply(/[\u0600-\u06FF]/.test(String(msg.msgText ?? "")) ? "ar" : "en");
+    if (err instanceof SlotChoiceRequiredError) {
+      // The turn tried to write a time the patient never chose (2026-12-15, final acceptance).
+      // Nothing was written; the patient is asked which time instead of being handed to staff.
+      const lang: SupportedLanguage = /[\u0600-\u06FF]/.test(String(msg.msgText ?? "")) ? "ar" : "en";
+      let clinicForAsk: Clinic | null = null;
+      try {
+        clinicForAsk = getClinicById(eventClinicId(msg));
+      } catch {
+        clinicForAsk = null;
+      }
+      logger.warn(
+        { phone: maskPhone(msg.phone), slot: err.slot?.start_at },
+        "the turn refused to write a time nobody chose — asking which time",
+      );
+      reply = clinicForAsk
+        ? askWhichTimeReply(clinicForAsk, err.slot, err.offered, null, lang)
+        : lang === "en"
+          ? "Which time suits you?"
+          : "تحب أنهي وقت؟";
+    } else {
+      logger.warn({ err: (err as Error)?.message }, "the turn threw — answering with the handoff line");
+      reply = transientReply(/[\u0600-\u06FF]/.test(String(msg.msgText ?? "")) ? "ar" : "en");
+    }
   }
-  holdAffirmedSlot(msg.phone, eventClinicId(msg), String(msgForInner.msgText ?? ""), reply);
-  reply = (await serveBookingRequestWhileModelDown(msg, reply)) as string;
+  if (!meta.engineAuthored) {
+    holdAffirmedSlot(msg.phone, eventClinicId(msg), String(msgForInner.msgText ?? ""), reply);
+    reply = (await serveBookingRequestWhileModelDown(msg, reply)) as string;
+  }
   // A provider blip is not a handoff: the chat stays with the bot, and the model-down path may still
   // book a time the patient stated (2026-12-13).
   // A no-show turn must not contradict its own record, and must always offer to book again
@@ -2386,55 +3359,100 @@ async function handleTextMessage(msg: MessageCreated): Promise<string> {
     // to "Do you treat sensitive teeth?" said the patient should come in soon, and that word alone
     // wrote an urgent row for a question about a service. The clinic's own word for an emergency is
     // a place to go, so that is what counts.
-    const replySaysUrgent =
-      /(?:طوارئ|مستشفى|إسعاف|اسعاف|حالة طارئة|عناية مركزة|أقرب مستشفى|emergency|hospital|A&E)/iu.test(
-        replyText,
-      );
-
     // 2. The message says this is urgent (backstop, deliberately broad).
     const messageSaysUrgent =
-      /(?:نازف|نزيف|بينزف|بتنزف|وجع|بيوجعني|بتوجعني|وجعت|ألم|وجعان|وجعانة|بيعور|بيعورني|بتعور|عور|مضروب|ملتهب|مكسور|كسر|ورم|منتفخ|تورم|سخونية|سخونه|حرارة|حشو وقع|حادثة|مش قادر آكل|مش قادر انام|مش قادر أنام|\b(?:broke|broken|pain|painful|hurt|hurts|hurting|ache|aching|bleeding|blood|swollen|swelling|fever|injured|injury|emergency|knocked out|can't eat|can't sleep)\b)/iu.test(
+      /(?:نازف|نزيف|بينزف|بيتنزف|بتنزف|وقع|طاح|اتزحلق|دماغه|دماغها|راسه|راسها|حرق|اتحرق|بلع|شرق|مش قادر يتنفس|أتنفس|اتنفس|أخذ نفسي|اخد نفسي|أخد نفسي|مش قادر أخد نفس|مش قادر اخد نفس|نفسي واقف|نفسى واقف|ضيق في النفس|كتمة|فقد الوعي|وجع|بيوجعني|بتوجعني|وجعت|ألم|وجعان|وجعانة|بيعور|بيعورني|بتعور|عور|مضروب|ملتهب|مكسور|كسر|ورم|منتفخ|تورم|سخونية|سخونه|حرارة|حشو وقع|حادثة|مش قادر آكل|مش قادر انام|مش قادر أنام|\b(?:broke|broken|pain|painful|hurt|hurts|hurting|ache|aching|bleeding|blood|swollen|swelling|fever|injured|injury|emergency|knocked out|can't eat|can't sleep|fell|fall|head injury|hit his head|hit her head|hit their head|burn|burned|swallowed|choking|can't breathe|cannot breathe|trouble breathing|unconscious|fainted)\b)/iu.test(
         patientText,
       );
 
     // 3. Guards: a past injury and somebody else's pain are not this patient in pain — unless the
     // reply itself is about an emergency, in which case the reply wins.
-    const pastTense = /(?:امبارح|أمبارح|امس|أمس|الشهر اللي فات|الشهر الماضي|من سنة|من زمان|yesterday|last week|last month|a while ago|years ago)/iu.test(
+    // A symptom that is still going on is not a past event, even when it started yesterday: «نازف من
+    // امبارح» is a patient bleeding now (2026-12-15). An ongoing marker cancels the past-tense guard;
+    // a finished injury ("I broke my arm last month") keeps it.
+    const ongoing = /(?:بقالي|لسه|لسة|من امبارح|من امس|من أمس|من الصبح|لحد دلوقتي|من ساعة|من يومين|من اسبوع|من أسبوع|\bsince\b|\bfor (?:a|two|three|\d+)\s+(?:days?|hours?|weeks?))/iu.test(
       patientText,
     );
+    const pastTense =
+      !ongoing &&
+      /(?:امبارح|أمبارح|امس|أمس|الشهر اللي فات|الشهر الماضي|الأسبوع اللي فات|الاسبوع اللي فات|الأسبوع الماضي|الاسبوع الماضي|من سنة|من زمان|yesterday|last week|last month|a while ago|years ago)/iu.test(
+        patientText,
+      );
     const thirdParty = /(?:صاحبي|صديقي|ابني|بنتي|والدتي|والدي|مراتي|جوزي|أخويا|اخويا|my friend|my son|my daughter|my wife|my husband|my mother|my father|my brother|my sister)/iu.test(
       patientText,
     );
     // The reply wins only when it actually points at an emergency service. A reply that merely talks
     // about pain is not enough to make somebody else's toothache, or a gym injury last month, into
     // this patient's emergency (2026-12-13 live — those two wrote rows they should not have).
-    const replyPointsAtEmergency = /(?:طوارئ|مستشفى|إسعاف|اسعاف|emergency|hospital|A&E)/iu.test(replyText);
-    const guarded = (pastTense || thirdParty) && !replyPointsAtEmergency;
+    // Urgency is a property of the patient's own message, never of the model's reply (2026-12-15,
+    // verifier): a sensitive-teeth question tripped the urgent rule about one run in eleven because
+    // the model's answer mentioned pain and an emergency room. What the patient said decides; what
+    // the model wrote never does.
+    // Somebody else's past injury is not this patient's emergency, but a parent bleeding now is, and a
+    // receptionist must see it whoever the patient is (2026-12-24, parent). The Dec 15 rule narrows to
+    // what it was protecting against: a hypothetical question («لو حد بيتنزف أعمل إيه؟»), an injury
+    // that is already handled, and a third-party symptom that is not urgent.
+    const thirdPartyEmergency = /(?:نازف|نزيف|بينزف|بيتنزف|بتنزف|حادثة|مغمى|إغماء|اغماء|مكسور|كسر|حرق|اتحرق|وقع|طاح|دماغه|راسه|اتعور|اتعورت|بلع|شرق|كتمة|مش قادر يتنفس|أتنفس|اتنفس|أخذ نفسي|اخد نفسي|أخد نفسي|مش قادر أخد نفس|مش قادر اخد نفس|نفسي واقف|نفسى واقف|مش قادر ياخد نفس|ضيق نفس|ضيق في النفس|فقد الوعي|bleeding|blood|accident|fell|fallen|fainted|unconscious|injured|burn|burned|swallowed|choking|head injury|hit (?:his|her|their) head|can't breathe|cannot breathe|trouble breathing)/iu.test(
+      patientText,
+    );
+    const hypothetical = /(?:^|[\s،,])(?:لو|إذا|اذا)[\s]|(?:أعمل|اعمل)\s+(?:إيه|ايه)|what (?:should|do|can) (?:i|we|one) do|what would you do/iu.test(
+      patientText,
+    );
+    const guarded = pastTense || hypothetical || (thirdParty && !thirdPartyEmergency);
 
-    const urgent = !guarded && (replySaysUrgent || messageSaysUrgent);
+    const urgent = !guarded && messageSaysUrgent;
+    // A question about medicine is a medical question, not an emergency (2026-12-24, parent): the
+    // patient asking «آخد مضاد حيوي؟» has a symptom, so the urgent path answers and acknowledges it,
+    // but the queue row says what it is. Added at this caller, not in the shared writer, so no other
+    // route's label moves. Bleeding or an accident in the same message keeps it an emergency.
+    const asksForMedicine =
+      /(?:مضاد حيوي|مضاد|دوا|دواء|مرهم|جرعة|جرعه|مسكن|بنادول|بروفين|روشتة|روشته|ينفع آخد|ينفع اخد|آخد ايه|اخد ايه|آخد إيه|antibiotic|medicine|medication|painkiller|pain killer|dose|dosage|prescription|should i take|can i take)/iu.test(
+        patientText,
+      ) &&
+      !/(?:نازف|نزيف|بينزف|بتنزف|حادثة|إغماء|اغماء|مش قادر|bleeding|blood|accident|unconscious|fainted)/iu.test(
+        patientText,
+      );
+    // A medicine question with no bleeding is a medical question; anything else on this path is an
+    // emergency and says so in the queue, not only in the JSON detail (2026-12-24, parent).
+    // A true emergency - bleeding, a fall, a head injury, a burn, trouble breathing, someone who
+    // fainted - is its own kind; ordinary pain keeps the row it had (2026-12-25, parent: a toothache is
+    // not an A&E case, and it must still offer an appointment).
+    const emergencyNow = thirdPartyEmergency;
+    const notifKind = emergencyNow ? "emergency" : (asksForMedicine ? "medical_question" : "skipped");
+    const notifReason = asksForMedicine ? "medical_question" : "urgent_symptom";
     if (urgent) {
-      const phoneKey = String(msg.phone ?? "").replace(/@.*$/, "");
+      const phoneKey = canonicalPhone(String(msg.phone ?? ""));
       try {
-        const already = getDbInstance()
+        // The row for this message may already exist under another kind (a "complaint" written earlier
+        // in the same turn). Mark THAT row urgent rather than writing a second one, so the urgent
+        // signal is never silently swallowed by an earlier row (2026-12-15: real pain left a
+        // complaint row and no urgent marker at all).
+        const existing = getDbInstance()
           .prepare(
-            "SELECT 1 AS one FROM notification WHERE clinic_id = ? AND phone = ? AND message = ? AND created_at >= ? LIMIT 1",
+            "SELECT id FROM notification WHERE clinic_id = ? AND phone_key(phone) = phone_key(?) AND message = ? AND created_at >= ? ORDER BY id DESC LIMIT 1",
           )
-          .get(eventClinicId(msg), phoneKey, patientText.slice(0, 500), new Date(Date.now() - 10 * 60_000).toISOString());
+          .get(eventClinicId(msg), phoneKey, patientText.slice(0, 500), new Date(Date.now() - 10 * 60_000).toISOString()) as
+          | { id: number }
+          | undefined;
         // One message, one row (2026-12-13 live): the model failure had already written a "skipped"
         // row for this same message, so a pain message reached the clinic twice, once with no detail.
         getDbInstance()
           .prepare(
-            "DELETE FROM notification WHERE clinic_id = ? AND phone = ? AND kind = 'skipped' AND created_at >= ? AND (detail IS NULL OR detail NOT LIKE '%urgent_symptom%')",
+            "DELETE FROM notification WHERE clinic_id = ? AND phone_key(phone) = phone_key(?) AND kind = 'skipped' AND created_at >= ? AND (detail IS NULL OR detail NOT LIKE '%urgent_symptom%')",
           )
           .run(eventClinicId(msg), phoneKey, new Date(Date.now() - 60_000).toISOString());
-        if (!already) {
+        if (existing) {
+          getDbInstance()
+            .prepare("UPDATE notification SET kind = ?, detail = ? WHERE id = ?")
+            .run(notifKind, JSON.stringify({ reason: notifReason, signal: "message" }), existing.id);
+        } else {
           createNotification({
             clinic_id: eventClinicId(msg),
-            kind: "skipped",
-            phone: phoneKey,
+            kind: notifKind,
+            phone: String(msg.phone ?? "").replace(/@.*$/, ""),
             message: patientText.slice(0, 500),
             bot_reply: replyText || null,
-            detail: { reason: "urgent_symptom", signal: replySaysUrgent ? "reply" : "message" },
+            detail: { reason: notifReason, signal: "message" },
           });
         }
       } catch (err) {
@@ -2444,10 +3462,43 @@ async function handleTextMessage(msg: MessageCreated): Promise<string> {
       // 4. Every urgent reply acknowledges, says the clinic has been told, and offers the nearest
       // appointment. Emergency advice the model gave is kept — it is the right advice — and the offer
       // comes after it. A services list never goes out on an urgent turn.
-      const emergencyAdvice = (replyText.match(
-        /[^.؟\n]*(?:طوارئ|مستشفى|إسعاف|اسعاف|emergency|hospital|A&E|urgent care)[^.؟\n]*[.؟!]?/iu,
-      )?.[0] ?? "").trim();
+      // The advice is kept whole, never as a fragment: the old match started mid-word inside a
+      // parenthesis and cut the first sentence away, which on a head injury is the only sentence that
+      // matters (2026-12-24, live). If the reply does not point at an emergency service at all, the
+      // engine says it itself, complete, in the conversation's language.
+      const pointsAtService = /(?:طوارئ|مستشفى|إسعاف|اسعاف|emergency|hospital|A&E|urgent care)/iu.test(replyText);
+      const engineEmergencyLine = lang === "en"
+        ? "This needs A&E now - go to the nearest hospital."
+        : "ده محتاج طوارئ فوراً، روح أقرب مستشفى.";
+      // The line that matters most is never missing: an emergency reply always tells the patient to
+      // go to A&E, even when the model's own sentence only says the clinic does not handle it.
+      const advisesService = /(?:روح|روحوا|اذهب|اذهبوا|راجع|راجعوا)\s*(?:أقرب\s*)?(?:مستشفى|طوارئ)|go to (?:the )?(?:nearest )?(?:hospital|A&E|emergency)/iu.test(
+        replyText,
+      );
+      // The A&E line belongs to the emergency family and nothing else (2026-12-25, parent): a
+      // toothache sent to hospital teaches the patient the bot exaggerates. Ordinary pain keeps the
+      // model's own advice and the booking offer.
+      // Ordinary pain must not carry the A&E line even when the model's own draft has one: the whole
+      // sentence goes, not just the engine's prefix (2026-12-25, parent).
+      const withoutEmergencySentences = replyText
+        .split(/(?<=[.!؟])\s+/u)
+        .filter((sentence) => !/(?:طوارئ|مستشفى|إسعاف|emergency|hospital|A&E|urgent care|اللي بنقدمه|بنقدم|what we (?:do )?offer|we don't offer|which one would you like)/iu.test(sentence))
+        .join(" ")
+        .trim();
+      const emergencyAdvice = emergencyNow
+        ? (advisesService
+            ? replyText.trim()
+            : [engineEmergencyLine, pointsAtService ? replyText.trim() : ""].filter(Boolean).join(" "))
+        : withoutEmergencySentences;
+      // Nothing on an emergency turn offers, promises or implies waiting (2026-12-25, parent): an
+      // appointment offer beside "go to A&E" reads as an alternative to going. The clinic being told is
+      // a statement of fact, phrased so it is not an invitation to wait, and no booking question goes
+      // out at all. The staff alert above is untouched - the emergency row is still written and first.
       const acknowledge =
+        lang === "en"
+          ? "The clinic team has been alerted as well. Please don't wait for a reply from us."
+          : "فريق العيادة اتبلّغ كمان. من فضلك ما تستناش رد مننا.";
+      const routineAcknowledge =
         lang === "en"
           ? "I'm sorry you're going through that. I've told the clinic team, and they will get back to you here."
           : "حاسس بيك، وبلّغت فريق العيادة وهما هيتواصلوا معاك هنا.";
@@ -2455,7 +3506,28 @@ async function handleTextMessage(msg: MessageCreated): Promise<string> {
         lang === "en"
           ? "Would you like me to book you the nearest appointment?"
           : "تحب أحجزلك أقرب ميعاد؟";
-      reply = [emergencyAdvice, acknowledge, offer].filter((part) => part.length > 0).join(" ");
+      if (emergencyNow) {
+        // One alert, said once (2026-12-25, parent: the Arabic reply said the team was told twice), and
+        // never the clinic's address or phone beside a direction to hospital - the wrong thing to put
+        // in front of someone in an emergency.
+        const alreadyAlerted = /(?:أبلغت|ابلغت|تم إبلاغ|تم ابلاغ|فريق العيادة اتبلّغ|فريق العيادة اتبلغ|هيتواصلوا|told the clinic team|alerted the clinic team|the clinic team has been)/iu.test(emergencyAdvice);
+        const clinicNow = getClinicById(eventClinicId(msg));
+        const addressDigits = String(clinicNow?.address ?? "").replace(/\D/g, "");
+        const clinicPhone = String(clinicNow?.phone ?? "").replace(/\D/g, "");
+        const withoutClinicDetails = emergencyAdvice
+          .split(/(?<=[.!؟?])\s+/u)
+          .filter((sentence) => {
+            const digits = sentence.replace(/\D/g, "");
+            const namesAddress = /(?:العنوان|عنوان العيادة|address)/iu.test(sentence) && addressDigits.length > 3 && digits.includes(addressDigits.slice(0, 6));
+            const givesPhone = clinicPhone.length > 5 && digits.includes(clinicPhone.slice(-6));
+            return !namesAddress && !givesPhone;
+          })
+          .join(" ")
+          .trim();
+        reply = [withoutClinicDetails, alreadyAlerted ? "" : acknowledge].filter((part) => part.length > 0).join(" ");
+      } else {
+        reply = [emergencyAdvice, routineAcknowledge, offer].filter((part) => part.length > 0).join(" ");
+      }
     }
   }
 
@@ -2465,7 +3537,7 @@ async function handleTextMessage(msg: MessageCreated): Promise<string> {
   // behind the handoff). A turn where the patient gave a name is not counted, and one episode writes
   // one row.
   if (
-    !meta.silentReason &&
+    !meta.engineAuthored && !meta.silentReason &&
     typeof reply === "string" &&
     /(?:your (?:full )?name|the name|what name|name to (?:confirm|complete)|اسم حضرتك|اسمك|الاسم)/i.test(reply)
   ) {
@@ -2562,7 +3634,7 @@ async function handleTextMessage(msg: MessageCreated): Promise<string> {
   // the inner guard chain and only for short replies that carry no recorded fact.
   // A turn the provider never answered (or that staff took over) owns its own copy and its own row;
   // the facility gate does not rewrite a holding line (2026-12-13).
-  if (!meta.silentReason && typeof reply === "string" && reply.trim()) {
+  if (!meta.engineAuthored && !meta.silentReason && typeof reply === "string" && reply.trim()) {
     let facilityClinic: Clinic | null = null;
     try {
       facilityClinic = getClinicById(eventClinicId(msg));
@@ -2570,7 +3642,32 @@ async function handleTextMessage(msg: MessageCreated): Promise<string> {
       facilityClinic = null;
     }
     const patientText = String(msg.msgText ?? "");
-    const verdict = guardFacilityReply(patientText, reply, facilityClinic, {
+    // Every question in the message is answered, in the order it was asked (2026-12-16). When this
+    // pass speaks, the single-subject gate below stands down: the answers are already composed.
+    const composed = facilityClinic
+      ? composeMultiQuestion(patientText, facilityClinic, /[\u0600-\u06FF]/.test(patientText) ? "ar" : "en")
+      : null;
+    if (composed) {
+      const bookingHalf =
+        split.facility &&
+        split.booking !== String(msg.msgText ?? "") &&
+        !facilitySubjectIn(reply);
+      reply = bookingHalf ? `${reply.trim()}\n${composed.text}` : composed.text;
+      for (const subjectId of composed.unrecorded) {
+        const queued = createNotification({
+          clinic_id: eventClinicId(msg),
+          kind: "skipped",
+          phone: String(msg.phone ?? "").replace(/@.*$/, ""),
+          message: String(msg.msgText ?? "").slice(0, 500),
+          bot_reply: reply,
+          detail: { reason: "unrecorded_facility_question", subject: subjectId },
+        });
+        if (queued === null) {
+          logger.warn({ clinic_id: eventClinicId(msg), subject: subjectId }, "an unrecorded facility question could not be queued");
+        }
+      }
+    }
+    const verdict = composed ? { action: "pass" as const } : guardFacilityReply(patientText, reply, facilityClinic, {
       lang: /[\u0600-\u06FF]/.test(patientText) ? "ar" : "en",
       before: apptBeforeGate,
       after: snapshotAppointment(msg.phone, eventClinicId(msg)),
@@ -2620,7 +3717,7 @@ async function handleTextMessage(msg: MessageCreated): Promise<string> {
     } catch {
       /* keep the default */
     }
-    if (!handedOff && shouldAskWhichDay(patientText, reply, tz)) {
+    if (!meta.engineAuthored && !meta.catalogPriceReply && !handedOff && shouldAskWhichDay(patientText, reply, tz)) {
       reply = /[\u0600-\u06FF]/.test(patientText) ? ASK_WHICH_DAY.ar : ASK_WHICH_DAY.en;
     }
   }
@@ -2646,9 +3743,59 @@ async function handleTextMessage(msg: MessageCreated): Promise<string> {
   const text = String((msg as { msgText?: string }).msgText ?? "");
   // Run after the optional writer: it can shorten an otherwise useful answer into a dead end.
   // Do not interfere with explicit takeover or duplicate a provider-failure notification.
-  if (!meta.silentReason && isBareInformationDeadEnd(reply)) {
+  if (!meta.engineAuthored && !meta.silentReason && !meta.catalogPriceReply && isBareInformationDeadEnd(reply)) {
     const lang = /[\u0600-\u06FF]/.test(text) ? "ar" : "en";
+    // A booking request with a time is the engine's to serve, never the staff's to read
+    // (2026-12-14, live: "tomorrow 6 PM" became a handoff).
+    const held = holdStatedTimeForBooking(msg, text, lang);
+    if (held) return held;
     return queueMissingInformation(msg, lang);
+  }
+  // A promise that a person will follow up must have a row behind it (2026-12-14, verifier):
+  // "بعتّ سؤالك لفريق العيادة" with nothing queued, and "the doctor will answer your questions at
+  // your visit", both reached patients with no row. Either the row is written here or the promise is
+  // not made.
+  if (!meta.silentReason && typeof reply === "string" && promisesStaffFollowUp(reply)) {
+    // A request to book is the most common thing a patient asks for and is never a handoff
+    // (2026-12-14, live on 011: "tomorrow 6 PM" came back as "I passed your message to the clinic
+    // team"). The booking path takes the turn over, and no row is written for a handoff that did not
+    // happen.
+    const bookingLang: "ar" | "en" = /[\u0600-\u06FF]/.test(text) ? "ar" : "en";
+    // A clinic with no doctors cannot serve a booking at all: its handoff is the correct answer and
+    // its row is already written (2026-12-15).
+    const noDoctors = ((getClinicById(eventClinicId(msg))?.doctors ?? []) as unknown[]).length === 0;
+    const bookingHeld = noDoctors ? null : holdStatedTimeForBooking(msg, text, bookingLang);
+    if (bookingHeld) {
+      reply = bookingHeld;
+      return reply;
+    }
+    try {
+      const phoneKey = canonicalPhone(String(msg.phone ?? ""));
+      const already = hasNotificationRowFor(eventClinicId(msg), msg.phone, new Date(Date.now() - 60_000).toISOString());
+      if (!already) {
+        const written = createNotification({
+          clinic_id: eventClinicId(msg),
+          kind: "skipped",
+          phone: phoneKey,
+          patient_name: null,
+          message: text.slice(0, 500),
+          bot_reply: reply,
+          detail: { reason: "promise_without_row" },
+        });
+        if (written === null) throw new Error("notification row was not written");
+        logger.info(
+          { phone: maskPhone(msg.phone), clinic_id: eventClinicId(msg) },
+          "reply promised a staff follow-up with no row — one written before sending",
+        );
+      }
+    } catch (err) {
+      logger.warn({ err }, "could not write the row behind a staff-follow-up promise");
+      // No row means no promise (2026-12-15, verifier): a patient told "the team will answer you"
+      // when nobody was told is worse than an honest sentence.
+      reply = /[\u0600-\u06FF]/.test(String(reply))
+        ? "معلش، مقدرتش أوصل سؤالك لفريق العيادة دلوقتي. تحب أحاول تاني؟"
+        : "Sorry — I couldn't reach the clinic team just now. Would you like me to try again?";
+    }
   }
   const said = typeof reply === "string" && reply.trim().length > 0;
 
@@ -2709,7 +3856,7 @@ async function handleTextMessage(msg: MessageCreated): Promise<string> {
 
 async function handleTextMessageInner(
   msg: MessageCreated,
-  meta: { silentReason?: "takeover" | "skipped" } = {},
+  meta: TextTurnMeta = {},
 ): Promise<string> {
   const activeClinic = getClinicById(eventClinicId(msg));
   if (!activeClinic) {
@@ -2718,6 +3865,50 @@ async function handleTextMessageInner(
   const clinic = activeClinic;
   const tz = activeClinic.tz || "Africa/Cairo";
   const targetClinicId = activeClinic.id;
+
+  // ── The model-first engine (2026-12-18) ───────────────────────────────────────────────────────
+  // Chosen by ENGINE_MODE, default "rules". The rule engine below is untouched and is the way back:
+  // one environment variable, no revert. Everything deterministic stays outside this branch — the
+  // inbound kind gate, the outbound proof gate, the empty-body rule and the queue all run before a
+  // turn ever reaches here, and none of them reads this flag.
+  if ((process.env.ENGINE_MODE ?? "rules") === "model") {
+    const priorState = getConversationStateAnyForm(msg.phone, activeClinic.id);
+    const priorHistory = ((priorState?.context?.history ?? []) as Array<{ role: "user" | "assistant"; content: string }>)
+      .filter((turn) => turn && (turn.role === "user" || turn.role === "assistant") && String(turn.content ?? "").trim());
+    const patientText = String(msg.msgText ?? "");
+    const result = await runModelFirstTurn(activeClinic, msg.phone, patientText, priorHistory, {
+      pendingBooking: readPendingModelBooking(priorState?.context?.pendingModelBooking),
+      catalogPriceContext: typeof priorState?.context?.modelCatalogPriceQuery === "string" ? priorState.context.modelCatalogPriceQuery : undefined,
+      previousReplyWasPrice: priorState?.context?.modelLastReplyWasPrice === true,
+      slotOffer: readModelSlotOffer(priorState?.context?.modelSlotOffer),
+    });
+    if (result.catalogPriceReply) meta.catalogPriceReply = true;
+    if (result.engineAuthored) meta.engineAuthored = true;
+    try {
+      upsertConversationState(
+        msg.phone,
+        {
+          state: (priorState?.state ?? "welcome") as never,
+          context: {
+            ...(priorState?.context ?? {}),
+            history: [...priorHistory, { role: "user", content: patientText }, { role: "assistant", content: result.reply }],
+            pendingModelBooking: result.pendingBooking ?? null,
+            modelSlotOffer: result.slotOffer ?? null,
+            modelCatalogPriceQuery: result.catalogPriceContext ?? priorState?.context?.modelCatalogPriceQuery ?? null,
+            modelLastReplyWasPrice: Boolean(result.catalogPriceContext),
+          },
+        },
+        activeClinic.id,
+      );
+    } catch (err) {
+      logger.warn({ err, clinic_id: activeClinic.id }, "model-first turn could not persist its history");
+    }
+    logger.info(
+      { clinic_id: activeClinic.id, tools: result.toolCalls.map((call: { name: string }) => call.name), stripped: result.stripped, providerFailed: result.providerFailed },
+      "model-first turn",
+    );
+    return result.reply;
+  }
 
   // An appointment that ended and nobody attended to is marked before this turn is answered
   // (2026-12-13): the only writer of a no-show used to be the patient's own message, so a patient
@@ -2734,6 +3925,11 @@ async function handleTextMessageInner(
   const apptBefore = snapshotAppointment(msg.phone, targetClinicId);
 
   let conversation = getSession(activeClinic.id, msg.phone);
+  // What the patient saw last, before this turn changes anything: used at the end to catch a reply
+  // that repeats it word for word (2026-12-14 live on 011). It lives in the context because the
+  // engine's own replacement lines are not what the transcript stores.
+  const lastAssistantAtTurnStart = (conversation?.context as { lastSentReply?: string } | undefined)
+    ?.lastSentReply;
   let customer = getCustomerByPhone(msg.phone, activeClinic.id);
   const initialLang = (conversation?.context.language || customer?.language || "ar") as SupportedLanguage;
   let userText = clipInboundText(msg.msgText || "");
@@ -2750,9 +3946,21 @@ async function handleTextMessageInner(
   // A chat that has promised the patient a person is inert (2026-12-13, verifier): nothing typed
   // here writes an appointment, and the answer is the same promise until staff pick it up.
   if (conversation && (conversation.context as { handedOff?: boolean }).handedOff) {
-    return detectedLang === "en"
+    // A line the patient has just seen must not arrive again word for word (2026-12-14): these
+    // early returns skip the duplicate check further down, so «؟» then «.» sent the same promise
+    // twice. Say the same thing, freshly.
+    const promise = detectedLang === "en"
       ? "I've passed this to the clinic team — someone will reply here."
       : "بعتّ رسالتك لفريق العيادة وهيرد عليك حد هنا.";
+    const out = freshLine(promise, lastAssistantAtTurnStart, detectedLang);
+    // Remember what the patient saw, so the next message can tell whether it is a repeat.
+    try {
+      const ctx = (getConversationStateAnyForm(msg.phone, activeClinic.id)?.context ?? {}) as Record<string, unknown>;
+      upsertConversationState(msg.phone, { state: "escalate", context: { ...ctx, handedOff: true, lastSentReply: out } }, activeClinic.id);
+    } catch {
+      // best effort: the line still goes out, it just is not remembered
+    }
+    return out;
   }
 
   // Guard: If human takeover is active, stay completely silent to prevent looping
@@ -2806,8 +4014,20 @@ async function handleTextMessageInner(
       } catch (err) {
         logger.warn({ err, phone: maskPhone(msg.phone) }, "could not alert staff that a held patient wants to book");
       }
+      // A request to book is a booking, in whatever words it arrives (2026-12-14): it may never end
+      // in «وصلت رسالتك، وفريق العيادة هيرد عليك». The chat comes back to the bot, staff are told it
+      // did, and this very turn is answered. Decided on intent, never on a list of phrases.
+      setHumanTakeover(msg.phone, false, activeClinic.id);
+      clearTakeoverHolding(msg.phone, activeClinic.id);
+      try {
+        const { escalateReason: _dropped, ...rest } = (persistedState?.context ?? {}) as Record<string, unknown>;
+        upsertConversationState(msg.phone, { state: "welcome", context: rest }, activeClinic.id);
+      } catch (err) {
+        logger.warn({ err, phone: maskPhone(msg.phone) }, "could not return a held chat to the bot for a booking");
+      }
+      persistedState = getConversationStateAnyForm(msg.phone, activeClinic.id);
     }
-    {
+    if (!isFreshIntent) {
       logger.info({ phone: maskPhone(msg.phone) }, "🤫 Human takeover active — suppressing bot reply to prevent looping");
       meta.silentReason = "takeover";
       if (conversation) {
@@ -2863,6 +4083,14 @@ async function handleTextMessageInner(
     return reply;
   }
 
+  // «اقصد اسمه ايه» right after the doctor list asks for the name we just gave (2026-12-17, live):
+  // the follow-up has no doctor word of its own, so it fell to the model and the patient was asked
+  // for a time instead. A pronoun follow-up carries the question it follows.
+  const recentTurns = (conversation?.msgs ?? persistedState?.context?.history ?? []) as Array<{ role: string; content: string }>;
+  const lastAssistantLine = [...recentTurns].reverse().find((turn) => turn.role === "assistant" && String(turn.content ?? "").trim())?.content ?? "";
+  const nameFollowUp = doctorNameFollowUp(activeClinic, userText, lastAssistantLine, detectedLang);
+  if (nameFollowUp) return nameFollowUp;
+
   const factReply = clinicFactReply(activeClinic, userText, detectedLang);
   if (factReply) {
     // A factual answer neither books nor commits a pending change. Explicitly abandoning an
@@ -2875,6 +4103,31 @@ async function handleTextMessageInner(
         else if (persistedState) upsertConversationState(msg.phone, { state: persistedState.state, context: next }, targetClinicId);
       }
     }
+    // The fact answer is part of the conversation (2026-12-17, live): without it in the transcript,
+    // the turn after it («اقصد اسمه ايه») could not see that we had just named the doctors, and the
+    // pronoun had nothing to point at.
+    // A patient's first question persists exactly like a later one (2026-12-17, verifier): on a fresh
+    // thread there is no in-memory conversation yet, so this step was skipped and the fact answer
+    // never reached the stored history. The turn after it («اقصد اسمه ايه») then had nothing to point
+    // at, which is why the pronoun follow-up only worked once the thread already had turns.
+    if (conversation) {
+      conversation.msgs.push({ role: "user", content: userText }, { role: "assistant", content: factReply });
+      persistConversation(msg.phone, activeClinic.id, conversation);
+    } else {
+      const stored = getConversationStateAnyForm(msg.phone, activeClinic.id);
+      const priorHistory = (stored?.context?.history ?? []) as Array<{ role: string; content: string }>;
+      upsertConversationState(
+        msg.phone,
+        {
+          state: (stored?.state ?? "welcome") as never,
+          context: {
+            ...(stored?.context ?? {}),
+            history: [...priorHistory, { role: "user", content: userText }, { role: "assistant", content: factReply }],
+          },
+        },
+        activeClinic.id,
+      );
+    }
     return factReply;
   }
 
@@ -2883,14 +4136,51 @@ async function handleTextMessageInner(
     return detectedLang === "en" ? "Sorry you had to wait. What can I help you with?" : "معلش على التأخير. أقدر أساعدك في إيه؟";
   }
 
+  // A service question is answered from the clinic's own service and price list (2026-12-15). Live
+  // English: "Do you treat sensitive teeth?" was handed to staff 3 times out of 4 and filed a
+  // complaint row, for something the clinic lists. The clinic's data answers it; only a treatment the
+  // clinic does not list goes to the team, and then the patient is told plainly that we do not have
+  // it rather than that someone will answer.
+  if (
+    asksAboutService(userText) &&
+    !namesClockTime(userText) &&
+    !requestsBookingOpenings(userText) &&
+    !isCancelIntent(userText) &&
+    !isRescheduleIntent(userText) &&
+    !getActiveAppointmentByPhone(msg.phone, activeClinic.id)
+  ) {
+    const svc = serviceFromClinic(userText, activeClinic, detectedLang);
+    if (svc.known) {
+      conversation?.msgs.push({ role: "user", content: userText }, { role: "assistant", content: svc.answer });
+      if (conversation) persistConversation(msg.phone, activeClinic.id, conversation);
+      logger.info({ phone: maskPhone(msg.phone), service: svc.service }, "answered a service question from the clinic's list");
+      return svc.answer;
+    }
+    // A treatment the engine can look up but the clinic does not list: say so plainly, never promise
+    // a yes. A message that names no treatment at all keeps the flow it already had.
+    if (svc.lookedUp) {
+      // The clinic does not list it: say plainly that it is not on file, and queue the question for
+      // the team (2026-12-15). That is the only case that becomes clinic work.
+      logger.info({ phone: maskPhone(msg.phone) }, "a service question the clinic does not list — said so plainly and queued");
+      return queueMissingInformation(msg, detectedLang);
+    }
+  }
+
   // A bare hello is a complete request. Render the invitation here so neither model can omit it.
-  const insurance = /\b(?:insurance|insurer)\b|تامين/i.test(normalizeArabicLetters(userText));
+  // Coverage questions arrive in words that never say "insurance" (2026-12-16): «بتغطوا العلاج؟»,
+  // «انا معايا كارنيه شركة», "is the treatment covered by my plan", "do you accept my company card".
+  // Recognition only. The answer is still the clinic's recorded line or the honest handoff, because
+  // the data model holds no coverage to reason from: an invented yes is the worst answer available.
+  // The vocabulary is kept to coverage words so a price or a service question keeps its own answer.
+  const insurance = COVERAGE_QUESTION.test(normalizeArabicLetters(userText));
   if (insurance && !isCancelIntent(userText) && !isRescheduleIntent(userText) && !requestsBookingOpenings(userText)) {
     const recorded = matchLocalKnowledge(userText, targetClinicId)?.trim();
-    if (recorded && !isBareInformationDeadEnd(recorded) && (detectedLang === "ar" || !/[\u0600-\u06FF]/.test(recorded))) return recorded;
-    // A saved policy in the other language still goes through the translation path. Unrecorded
-    // policies never need a guess from the model, and the team gets a real dashboard item.
-    if (!recorded || isBareInformationDeadEnd(recorded)) return queueMissingInformation(msg, detectedLang);
+    // A recorded answer is returned in the clinic's own words whatever language the patient asked in
+    // (2026-12-16, verifier). An Arabic-only policy asked about in English used to fail the language
+    // test, skip the handoff below, and fall through the whole block: the question was dropped and
+    // the patient read a booking offer. There are two outcomes here, never three.
+    if (recorded && !isBareInformationDeadEnd(recorded)) return recorded;
+    return queueMissingInformation(msg, detectedLang);
   }
   const greeting = normalizeArabicLetters(userText).replace(/[!?.؟، ]+$/, "");
   const salam = /^(?:و?عليكم السلام|السلام عليكم)(?: ورحمه? الله(?: وبركاته)?)?$/i.test(greeting);
@@ -3010,7 +4300,7 @@ async function handleTextMessageInner(
     hour12: false,
     hourCycle: "h23",
   })
-    .format(new Date())
+    .format(new Date(engineNowMs()))
     .replace(", ", "T");
 
   // Handle patient reporting they didn't attend or declining
@@ -3340,9 +4630,13 @@ async function handleTextMessageInner(
           }
         }
         const ragContext = [activeContext, proposedSlotContext, offeredContext, timeGuidance, knowledgeContext(currentClinic.id, convLang), namedSlotContext].filter(Boolean).join("\n");
+        // Two days, not four (2026-12-15, parent): every day in this list is paid for on every turn
+        // that calls the model, and a patient who asks for a later day is served by the engine's own
+        // availability check, which reads the real slots rather than this context. Measured with
+        // scripts/provider-load.ts before the trim: 4,049 prompt tokens per booking turn.
         const multiDaySlots = listMultiDayAvailableSlots(
           todayInZone(currentClinic.tz),
-          4,
+          2,
           currentClinic,
           conversation?.context.doctorName ?? null,
         );
@@ -3399,7 +4693,7 @@ async function handleTextMessageInner(
               ? haggleContext
                 ? haggleReply(convLang)
                 : unpricedReplyGeneric(convLang)
-              : deadEndReply(convLang),
+              : (holdStatedTimeForBooking(msg, lastUserMsg, convLang) ?? deadEndReply(convLang)),
           };
           try {
             createNotification({
@@ -3495,6 +4789,23 @@ async function handleTextMessageInner(
           }
         }
         const latest = [...(conversation?.msgs ?? [])].reverse().find(m => m.role === "user")?.content ?? userText;
+        // A model slot whose length is not on the clinic's grid is not evidence that the clinic is
+        // busy (2026-12-16): when the patient's own message names that very hour, the length comes
+        // from the grid. A slot the patient never named is left as the model proposed it, so the
+        // invented-slot rule still refuses it.
+        {
+          const namedClock = statedClockTime(latest);
+          const slotClock = String(slot.start_at ?? "").slice(11, 16);
+          if (namedClock && namedClock === slotClock) {
+            const grid = templateSlots(
+              currentClinic,
+              String(slot.start_at).slice(0, 10),
+              resolveDoctorName(currentClinic, conversation?.context.doctorName ?? null) ?? null,
+            );
+            const onGrid = grid.find((g) => g.start_at.slice(11, 16) === slotClock);
+            if (onGrid && slot.end_at !== onGrid.end_at) slot.end_at = onGrid.end_at;
+          }
+        }
         const explicitTarget = parseTargetDate(latest, currentClinic.tz);
         const explicitWeekday = namedWeekday(latest);
         if (explicitTarget && (slot.start_at.slice(0, 10) !== explicitTarget.date ||
@@ -3506,6 +4817,7 @@ async function handleTextMessageInner(
           // Refused for availability (taken, past, off-grid), not because the model invented it.
           // The patient hears a different, honest sentence for each.
           if (conversation) (conversation.context as any).lastRefusalReason = "unavailable";
+          noteRefusedSlot(conversation, slot);
           return false;
         }
         // The invented-slot rule (slotOffer.ts): a time the patient states is a normal booking; a
@@ -3566,6 +4878,7 @@ async function handleTextMessageInner(
           }) === "invented"
         ) {
           if (conversation) (conversation.context as any).lastRefusalReason = "invented";
+          noteRefusedSlot(conversation, slot);
           return false;
         }
         // The bot may follow the patient anywhere, and may never invent a slot on its own
@@ -3578,6 +4891,23 @@ async function handleTextMessageInner(
       // time the bot itself suggested and no way forward. Refuse and re-offer from the recorded
       // list in the same turn (2026-12-10).
       slotRefusal: (slot: any) => {
+        // A refused time is refused for the rest of the conversation (2026-12-15, parent): it is
+        // never held and never booked later, whatever the patient or the model says next. Recorded
+        // here, at the one place the engine decides a proposal is refused, so no reply text has to be
+        // read back to find out.
+        if (slot?.start_at) {
+          const refusedCtx = conversation?.context as { refusedAt?: string[]; proposedSlot?: unknown } | undefined;
+          if (refusedCtx) {
+            const seen = Array.isArray(refusedCtx.refusedAt) ? refusedCtx.refusedAt : [];
+            refusedCtx.refusedAt = [...new Set([...seen, String(slot.start_at)])].slice(-20);
+            if ((refusedCtx.proposedSlot as { start_at?: string } | undefined)?.start_at === slot.start_at) {
+              refusedCtx.proposedSlot = undefined;
+            }
+            try {
+              if (conversation) persistConversation(msg.phone, activeClinic.id, conversation);
+            } catch {}
+          }
+        }
         const mine = getActiveAppointmentByPhone(msg.phone, activeClinic.id);
         if (mine && mine.start_at === slot?.start_at) {
           const label = apptLabel(mine);
@@ -3620,6 +4950,8 @@ async function handleTextMessageInner(
         if (conversation && candidates.length > 0) {
           conversation.context.offeredSlots = { day, times: candidates.map((s2) => s2.start_at.slice(11, 16)) };
           conversation.context.proposedSlot = undefined;
+          // A list is a question, not a choice: whatever the patient had chosen before is spent.
+          conversation.clearChoice();
         }
         const dayLabel = dateLabel(`${day}T00:00:00`, detectedLang);
         const why =
@@ -3728,8 +5060,13 @@ async function handleTextMessageInner(
       // `done` and `escalate` are finished conversations: resuming them made a restart inside
       // half an hour look like a patient mid-booking when the booking was already written
       // (2026-12-11).
+      // A welcome conversation that still holds a choice or a held time is mid-booking, not a fresh
+      // greeting: dropping its context lost the record and the name that completed it (2026-12-15).
+      const holdsChoice = !!(savedContext.chosenSlot || savedContext.proposedSlot || savedContext.offeredSlots);
       const resumable =
-        persistedState?.state && !["welcome", "done", "escalate"].includes(String(persistedState.state));
+        persistedState?.state &&
+        (!["welcome", "done", "escalate"].includes(String(persistedState.state)) ||
+          (String(persistedState.state) === "welcome" && holdsChoice));
       if (persistedState && fresh && resumable) {
         conversation.restore(persistedState.state, savedContext, savedContext.history as any);
         logger.info(
@@ -3743,27 +5080,126 @@ async function handleTextMessageInner(
 
   // Ensure current language is reflected in context
   conversation.context.language = detectedLang;
+  // The patient's own message for this turn, on the context: the choice trace and the commit's
+  // "named in their own words" check both read it (2026-12-15).
+  conversation.context.lastRaw = userText;
   // A time the engine itself offered, said back by the patient, is booked (2026-12-11 round 25).
   // After the length copy offered «11:00 أو 11:30 أو 12:00» for the new doctor, «خليها 11:00 مع د.
   // سامي» was answered "مش هقدر أحجز 11:00، المواعيد اتغيرت" and then offered 9:00 — two different
   // answers to "what is free" from one engine.
   {
+    // Only a message that writes the clock with minutes is read here, as before; the period is read
+    // the way the rest of the engine reads it, so «6:00 pm» is 18:00 and not 06:00 (2026-12-15).
     const asked = /\b(\d{1,2})[:.](\d{2})\b/.exec(userText);
+    const askedClock = asked ? statedClockTime(userText) : null;
     const heldOrOffered =
       (conversation.context.proposedSlot as { start_at?: string } | undefined)?.start_at ??
       (conversation.context.offeredSlots?.day ? `${conversation.context.offeredSlots.day}T00:00:00` : null);
     const askedDay = parseTargetDate(userText, tz)?.date ?? heldOrOffered?.slice(0, 10) ?? null;
-    if (asked && askedDay && conversation.context.name && !(conversation.context as any).awaitingServiceForSlot) {
-      const hhmm = `${String(Number(asked[1])).padStart(2, "0")}:${asked[2]}`;
+    if (
+      asked &&
+      askedDay &&
+      !(conversation.context as any).awaitingServiceForSlot &&
+      !isCancelIntent(userText) &&
+      !isRescheduleIntent(userText)
+    ) {
+      const hhmm = askedClock ?? `${String(Number(asked[1])).padStart(2, "0")}:${asked[2]}`;
       const offeredTimes = conversation.context.offeredSlots?.times ?? [];
       const wasOffered = offeredTimes.includes(hhmm) || askedDay === heldOrOffered?.slice(0, 10);
-      const match = wasOffered
-        ? listAvailableSlots(askedDay, activeClinic, conversation.context.doctorName ?? null).find(
-            (sl) => sl.start_at.slice(11, 16) === hhmm,
-          )
-        : undefined;
+      // A time the patient named with a day of their own is looked up even when it was never printed:
+      // they are asking for it, and the answer is whether that time is free (2026-12-15).
+      const match =
+        wasOffered || !!parseTargetDate(userText, tz)
+          ? listAvailableSlots(askedDay, activeClinic, conversation.context.doctorName ?? null).find(
+              (sl) => sl.start_at.slice(11, 16) === hhmm,
+            )
+          : undefined;
+      // A time the engine printed, or one the patient named with a day of their own: either way the
+      // answer is about their own time, not about one the model picked (2026-12-15). A bare time on
+      // the offered day is not enough — that answered about the wrong day.
+      if (!match && (offeredTimes.includes(hhmm) || !!parseTargetDate(userText, tz))) {
+        // The time the patient named was one the engine offered, and it has gone since: say that
+        // about their own time and re-offer around it, instead of answering about a time the model
+        // picked (2026-12-15).
+        const named = slotAt(askedDay, hhmm, activeClinic);
+        const gone = slotGoneReason(named as any, activeClinic, conversation.context.doctorName ?? null);
+        const why =
+          gone === "taken"
+            ? detectedLang === "en" ? "was taken a moment ago" : "اتحجز قبل رسالتك بلحظة"
+            : gone === "changed"
+              ? detectedLang === "en"
+                ? "is no longer on the clinic's schedule - the times changed since I offered it"
+                : "مش في مواعيد العيادة دلوقتي، المواعيد اتغيرت من وقت ما عرضته عليك"
+              : gone === "past"
+                ? detectedLang === "en" ? "has already passed" : "عدّى خلاص"
+                : gone === "notice"
+                  ? detectedLang === "en" ? "is inside the notice the clinic needs" : "أقرب من المدة اللي العيادة بتحتاج إشعار قبلها"
+                  : detectedLang === "en" ? "isn't available now" : "مش متاح دلوقتي";
+        const pool = listAvailableSlots(askedDay, activeClinic, conversation.context.doctorName ?? null);
+        const after = pool.filter((s2) => s2.start_at >= named.start_at);
+        const next = (after.length ? after : pool).slice(0, 3);
+        conversation.context.proposedSlot = undefined;
+        conversation.clearChoice();
+        if (next.length) {
+          conversation.context.offeredSlots = { day: askedDay, times: next.map((s2) => s2.start_at.slice(11, 16)) };
+        }
+        conversation.setState("choosing_slot");
+        persistConversation(msg.phone, activeClinic.id, conversation);
+        const askedLabel = formatTime12h(named.start_at, detectedLang);
+        if (!next.length) {
+          return detectedLang === "en"
+            ? `${askedLabel} ${why} and nothing is free that day. Which day suits you?`
+            : `${askedLabel} ${why} ومفيش مواعيد فاضية اليوم ده. أنهي يوم يناسبك؟`;
+        }
+        const times = next.map((s2) => formatTime12h(s2.start_at, detectedLang)).join(detectedLang === "en" ? ", " : "، ");
+        return detectedLang === "en"
+          ? `Sorry, ${askedLabel} ${why}. The nearest open times are ${times}. Which one suits you?`
+          : `معلش، ${askedLabel} ${why}. أقرب مواعيد فاضية: ${times}. تحب أنهي واحد؟`;
+      }
       if (match) {
+        // A slot held at the same start with a different end belongs to another doctor's grid: the
+        // doctor changed under the hold and the lengths do not fit (2026-12-11 round 23). Say that,
+        // rather than silently re-cutting the appointment or calling the time gone.
+        const heldBefore = conversation.context.proposedSlot as { start_at?: string; end_at?: string } | undefined;
+        if (heldBefore?.start_at === match.start_at && heldBefore.end_at && heldBefore.end_at !== match.end_at) {
+          const lenReply = heldSlotLengthReply(
+            activeClinic,
+            { start_at: heldBefore.start_at, end_at: heldBefore.end_at },
+            conversation.context.doctorName ?? null,
+            detectedLang,
+          );
+          if (lenReply) {
+            const day = String(match.start_at).slice(0, 10);
+            const next = listAvailableSlots(day, activeClinic, conversation.context.doctorName ?? null)
+              .filter((sl) => sl.start_at >= match.start_at)
+              .slice(0, 3)
+              .map((sl) => sl.start_at.slice(11, 16));
+            conversation.context.proposedSlot = undefined;
+            conversation.clearChoice();
+            if (next.length) conversation.context.offeredSlots = { day, times: next };
+            conversation.setState("choosing_slot");
+            conversation.msgs.push({ role: "assistant", content: lenReply });
+            persistConversation(msg.phone, activeClinic.id, conversation);
+            return lenReply;
+          }
+        }
         conversation.context.proposedSlot = { start_at: match.start_at, end_at: match.end_at };
+        // The patient said this time back in their own message: that is the choice (2026-12-15).
+        recordChoice(conversation.context, match, userText, "named");
+        // A time the patient named must be bookable (2026-12-15): the slot is held and the name is
+        // owed, so the rest of the turn writes it if it knows the name and the next turn completes it
+        // if it does not. Before this, a named time was dropped whenever the model answered with a
+        // question of its own.
+        // A time the patient named must be bookable (2026-12-15): the slot is held and the engine
+        // asks for the name in its own words, the way it does for every other held slot. A clinic
+        // with more than one service asks which service first, in that order, so there the turn runs.
+        // A time the patient named must be bookable (2026-12-15): the slot is held and the engine
+        // asks for the name in its own words. A clinic with more than one service asks which service
+        // first, in that order, so there the turn runs and the model's name is used if it has one.
+        if (!conversation.context.name && clinicServiceNames(activeClinic).length <= 1) {
+          return askForName(conversation, msg.phone, activeClinic.id, match, detectedLang);
+        }
+
         try {
           await commitBooking(msg.phone, conversation.context, activeClinic);
           conversation.setState("done");
@@ -3870,7 +5306,13 @@ async function handleTextMessageInner(
         ? `We don't have a doctor for ${missingSpecialty} at this clinic. The doctor here is ${list}. ${single ? "Shall I book you with them?" : "Which one would you like?"}`
         : `مفيش عندنا دكتور تخصص ${missingSpecialty}. المتاح هنا: ${list}. ${single ? "تحب أحجزلك معاه؟" : "تحب تحجز مع مين؟"}`;
     }
-    const unknownDoctor = answerLooksLikeName ? null : unknownDoctorMention(activeClinic, userText);
+    // «والدي بيتنزف ومحتاج دكتور حالاً» is an emergency, not a doctor's name (2026-12-24, probe: the
+    // bleeding message was answered "we have no doctor by that name"). Nothing in a message that
+    // reports bleeding or an accident is read as a doctor name.
+    const emergencyMessage = /(?:نازف|نزيف|بينزف|بيتنزف|بتنزف|حادثة|إغماء|اغماء|bleeding|blood|accident|unconscious|fainted)/iu.test(
+      userText,
+    );
+    const unknownDoctor = answerLooksLikeName || emergencyMessage ? null : unknownDoctorMention(activeClinic, userText);
     if (unknownDoctor) {
       const list = (activeClinic.doctors ?? [])
         .map((d) => (detectedLang === "en" ? englishDoctorName(d) : d.name))
@@ -3881,7 +5323,7 @@ async function handleTextMessageInner(
         ? `We don't have a doctor by that name or specialty at this clinic. Available: ${list}. Which one would you like?`
         : `مفيش عندنا طبيب بالاسم أو التخصص ده. المتاحين: ${list}. تحب تحجز مع مين؟`;
     }
-    const onlyDoctorRaw = answerLooksLikeName ? null : onlyDoctorMismatch(activeClinic, userText);
+    const onlyDoctorRaw = answerLooksLikeName || emergencyMessage ? null : onlyDoctorMismatch(activeClinic, userText);
     if (onlyDoctorRaw) {
       // The English reply carries the doctor's English name: "Who is the doctor there? Is she good?"
       // came back with an Arabic name in an English sentence (2026-12-13).
@@ -4195,6 +5637,45 @@ async function handleTextMessageInner(
   // Resolve short scheduling answers from the calendar before a provider call. A day or
   // period is a preference, not consent to book. Keep the actual offer in the flow state.
   {
+    // A bare hour is ambiguous, not absent (2026-12-15): ask which half of the day, hold nothing,
+    // book nothing. This runs before any slot resolution so the hour cannot be read as 05:00.
+    const bareHour = ambiguousHour(userText);
+    // Only when no list is on the table: with a list live, a bare number is the patient choosing from
+    // it, and the list path owns that turn (2026-12-15).
+    const listLive = (conversation.context.offeredSlots?.times ?? []).length > 0;
+    if (bareHour !== null && !listLive && namesClockTime(userText)) {
+      // Ambiguous only if the clinic can serve both readings. «at 5» in a clinic open 09:00-21:00 is
+      // 5 PM and nothing else, so the hour is taken rather than questioned; when both 5 and 17 exist,
+      // the patient is asked. Reading it as 05:00 and then answering with an unrelated list is the
+      // live defect this replaces (2026-12-15).
+      const dayGuess = parseTargetDate(userText, tz)?.date ?? todayInZone(tz);
+      const grid = templateSlots(activeClinic, dayGuess, conversation.context.doctorName ?? null).map((s2) =>
+        s2.start_at.slice(11, 16),
+      );
+      const pad = (n: number) => String(n).padStart(2, "0");
+      const amOpen = grid.includes(`${pad(bareHour)}:00`);
+      const pmOpen = bareHour + 12 <= 23 && grid.includes(`${pad(bareHour + 12)}:00`);
+      if (amOpen && pmOpen) {
+        const reply = detectedLang === "en"
+          ? `${bareHour} in the morning or ${bareHour} in the afternoon?`
+          : `الساعة ${bareHour} الصبح ولا بعد الضهر؟`;
+        conversation.context.proposedSlot = undefined;
+        conversation.context.chosenSlot = undefined;
+        conversation.msgs.push({ role: "user", content: userText }, { role: "assistant", content: reply });
+        persistConversation(msg.phone, targetClinicId, conversation);
+        return reply;
+      }
+      if (pmOpen && !amOpen) {
+        // Only one reading is bookable: mark the hour as the afternoon one, in place, so the resolver
+        // reads 17:00 rather than 05:00. Appending at the end left the number followed by the
+        // sentence's own question mark, which the period matcher could not see.
+        userText = userText.replace(
+          new RegExp(`(^|[^\\d])(\\d{1,2})(?![\\d:])`),
+          (_m, pre, n) => `${pre}${n} ${detectedLang === "en" ? "pm" : "مساءً"}`,
+        );
+      }
+    }
+
     const t = normalizeArabicLetters(userText).replace(/[؟?!.,،]+$/u, "").trim();
     const periodOnly = /^(?:الصبح|الصبحية|الصباح|بدري|بالليل|المساء|بعد الضهر|بعد الظهر|(?:in the )?(?:morning|afternoon|evening)|early)$/i.test(t);
     const dayOnly = !namesClockTime(userText) && (dayPhraseOnly(userText) || /^(?:today|tomorrow|tomorow|بعد بكره|بعد بكرة|غدا|اليوم|day after tomorrow)$/i.test(t));
@@ -4224,8 +5705,13 @@ async function handleTextMessageInner(
     if (freeToOffer && doctor && ((asksForOpenings && unambiguous) || selectedDoctorNow || (bookingThread && (requestedDay || periodOnly)))) {
       const preferenceSource = selectedDoctorNow ? lastPatient : userText;
       const period = periodOnly || asksForOpenings || selectedDoctorNow ? requestedPeriod(preferenceSource) : null;
+      // A held request is the patient's, and a re-ask to book does not release it (2026-12-15).
+      // «انا عاوز احجز كشف» after naming 6 PM tomorrow used to resolve the day to today, which made
+      // the held 18:00 invisible, cleared the choice and offered tonight's last slot instead. The
+      // held day now wins whenever the message names no day and the held slot is not in the past.
+      const heldDay = held && held.start_at.slice(0, 10) >= todayInZone(tz) ? held.start_at.slice(0, 10) : null;
       const wantedDay = requestedDay ?? (selectedDoctorNow ? parseTargetDate(lastPatient, tz)?.date : null) ??
-        ((periodOnly || !asksForOpenings) ? held?.start_at.slice(0, 10) ?? offered?.day ?? parseTargetDate(lastPatient, tz)?.date : null);
+        (heldDay ?? ((periodOnly || !asksForOpenings) ? offered?.day ?? parseTargetDate(lastPatient, tz)?.date : null));
       const today = todayInZone(tz);
       let day = wantedDay ?? today;
       const inPeriod = (slot: { start_at: string }) => !period || slotPeriod(slot.start_at) === period;
@@ -4237,7 +5723,14 @@ async function handleTextMessageInner(
       const label = dateLabel(day, detectedLang);
       const previouslyOffered = !asksForOpenings && offered?.day === day
         ? slots.filter((slot) => offered.times.includes(slot.start_at.slice(11, 16))) : [];
-      const single = !asksForOpenings && held?.start_at.slice(0, 10) === day && slots.find((slot) => slot.start_at === held.start_at) ||
+      // A request the patient named and still holds answers the re-ask (2026-12-15): the reply is
+      // about that time, not the first three free slots of the day. Without this, the held 6 PM
+      // stayed recorded while the bot answered with a morning ladder over it.
+      const namedChoice = conversation.context.chosenSlot;
+      const stillFree = (at: string | undefined) =>
+        !!at && at.slice(0, 10) === day ? slots.find((slot) => slot.start_at === at) : undefined;
+      const single = stillFree(held?.start_at) ||
+        stillFree(namedChoice?.source === "named" ? namedChoice.start_at : undefined) ||
         previouslyOffered[0];
       let reply: string;
       ctxAny.awaitingNameForSlot = false;
@@ -4266,6 +5759,7 @@ async function handleTextMessageInner(
       } else if (slots.length > 0) {
         const set = slots.slice(0, 3);
         conversation.context.offeredSlots = { day, times: set.map((slot) => slot.start_at.slice(11, 16)) };
+        conversation.clearChoice();
         const times = set.map((slot) => formatTime12h(slot.start_at, detectedLang)).join(detectedLang === "en" ? ", " : "، ");
         reply = detectedLang === "en" ? `I have ${times} on ${label}. Which time suits you?` : `${label} عندي ${times}. أنهي وقت يناسبك؟`;
       } else {
@@ -4289,9 +5783,13 @@ async function handleTextMessageInner(
     !namesClockTime(userText) &&
     !dayPhraseOnly(userText)
   ) {
-    return detectedLang === "en"
-      ? "I've passed this to the clinic team — someone will reply here."
-      : "بعتّ رسالتك لفريق العيادة وهيرد عليك حد هنا.";
+    return freshLine(
+      detectedLang === "en"
+        ? "I've passed this to the clinic team — someone will reply here."
+        : "بعتّ رسالتك لفريق العيادة وهيرد عليك حد هنا.",
+      lastAssistantAtTurnStart,
+      detectedLang,
+    );
   }
 
   // Pre-process user text to capture patient name ONLY if explicitly stated or asked
@@ -4370,6 +5868,10 @@ async function handleTextMessageInner(
         const slot = slotAt(day, statedClock, activeClinic);
         if (revalidateSlot(slot, activeClinic, conversation.context.doctorName ?? null)) {
           (conversation.context as { proposedSlot?: { start_at: string; end_at: string } }).proposedSlot = slot;
+          // The patient named this time in their own message, so it is their choice from here on
+          // (2026-12-15). Without this the hold was anonymous and the name that followed had no
+          // recorded choice to complete.
+          recordChoice(conversation.context, slot, trimmedText, "named");
         }
       }
     }
@@ -4396,6 +5898,7 @@ async function handleTextMessageInner(
     const ctxName = conversation.context as {
       proposedSlot?: { start_at: string; end_at: string };
       offeredSlots?: { day: string; times: string[] };
+      chosenSlot?: ChosenSlot;
       awaitingNameForSlot?: boolean;
       awaitingServiceForSlot?: boolean;
       doctorName?: string | null;
@@ -4406,21 +5909,67 @@ async function handleTextMessageInner(
     // The time on the table is the one the engine last told this patient was available: the hold it
     // kept, or the clock time in its own last reply, on the day the patient asked for (2026-12-13
     // live — the model affirmed «الساعة 6:00 مساءً ... متاحة» and the hold had been cleared).
+    // The recorded choice counts as on the table (2026-12-15): it is a time the patient named
+    // themselves, so a name that follows completes it even when the model's reply carried no slot.
     let nameSlot =
       ctxName.proposedSlot ??
       (getConversationState(msg.phone, activeClinic.id)?.context as { proposedSlot?: { start_at: string; end_at: string } } | undefined)
-        ?.proposedSlot;
+        ?.proposedSlot ??
+      (ctxName.chosenSlot ? { start_at: ctxName.chosenSlot.start_at, end_at: ctxName.chosenSlot.end_at } : undefined);
     // A slot has to be on the table in the conversation, not only in the engine's context: on the
     // refused-treatment turn the model held a slot and said only «تمام.», and a name after it was
     // written as a booking for a treatment the clinic never offered (round34).
     const slotOnTheTable = /(?:متاح|available|\d{1,2}:\d{2}|الساعة\s*\d)/i.test(lastAssistant);
-    // An unanswered "which service?" is a booking nobody chose yet: a name alone must not settle it
-    // (round34: the model attributed the booking to a treatment the clinic never offered).
+    // A name is not a choice of time (2026-12-15, final acceptance). The live failure: a patient was
+    // told 5:00, 6:00 and 6:30 were free, said "book it anyway", then gave a name — and the engine
+    // wrote 5:00, the first of the list. The name completes a time the patient really chose: the one
+    // the flow recorded when they picked it, or one their own messages name. Nothing else.
+    const heldClock = String((nameSlot as { start_at?: string } | null)?.start_at ?? "").slice(11, 16);
+    const patientNamedHeld =
+      !!heldClock &&
+      (statedClockTime(userText) === heldClock);
+    // A name turn completes an existing recorded choice or asks which time; it never records one
+    // (2026-12-15). It used to treat a time the patient had named on an earlier turn as their
+    // choice here, which is how "yes book it anyway" plus a name wrote a time the conversation had
+    // already refused — and on the day the offer list had drifted to.
+    // The record is persisted so a later turn can read it, so read it from the stored row too: the
+    // in-memory context is not always the object the earlier turn wrote (2026-12-15).
+    const storedChoice = (
+      getConversationStateAnyForm(msg.phone, activeClinic.id)?.context as { chosenSlot?: ChosenSlot } | undefined
+    )?.chosenSlot;
+    if (!ctxName.chosenSlot && storedChoice) ctxName.chosenSlot = storedChoice;
+    const chosenHere = !!nameSlot && ctxName.chosenSlot?.start_at === nameSlot.start_at;
     if (
       !ctxName.awaitingNameForSlot &&
       !ctxName.awaitingServiceForSlot &&
       slotOnTheTable &&
-      nameSlot
+      nameSlot &&
+      !chosenHere
+    ) {
+      // The time on the table was never the patient's: a name does not choose it. Ask which one,
+      // from the times the engine actually offered (2026-12-15, final acceptance).
+      const ask = askWhichTimeReply(
+        activeClinic,
+        nameSlot,
+        ctxName.offeredSlots,
+        conversation.context.doctorName ?? null,
+        detectedLang,
+      );
+      conversation.clearChoice();
+      conversation.msgs.push({ role: "assistant", content: ask });
+      persistConversation(msg.phone, activeClinic.id, conversation);
+      logger.info(
+        { phone: maskPhone(msg.phone), slot: nameSlot.start_at },
+        "a name arrived for a time nobody chose — asking which time",
+      );
+      return ask;
+    }
+    if (
+      !ctxName.awaitingNameForSlot &&
+      !ctxName.awaitingServiceForSlot &&
+      slotOnTheTable &&
+      nameSlot &&
+      chosenHere
     ) {
       try {
         ctxName.proposedSlot = nameSlot;
@@ -4436,6 +5985,19 @@ async function handleTextMessageInner(
         const header = bookingDoneHeader(conversation.context, detectedLang);
         return appt ? ensureConfirmationDetails(header, appt, activeClinic, detectedLang) : header;
       } catch (err) {
+        if (err instanceof SlotChoiceRequiredError) {
+          const ask = askWhichTimeReply(
+            activeClinic,
+            nameSlot,
+            ctxName.offeredSlots,
+            conversation.context.doctorName ?? null,
+            detectedLang,
+          );
+          conversation.clearChoice();
+          conversation.msgs.push({ role: "assistant", content: ask });
+          persistConversation(msg.phone, activeClinic.id, conversation);
+          return ask;
+        }
         if ((err as Error)?.name !== "AppointmentConflictError") {
           logger.warn({ phone: maskPhone(msg.phone), err: (err as Error)?.message }, "name-turn write failed");
         }
@@ -4495,6 +6057,22 @@ async function handleTextMessageInner(
         return detectedLang === "en"
           ? `You already have an appointment: ${label}. That is your own booking, so nothing new was created. Would you like to move it or cancel it?`
           : `انت عندك معاد محجوز بالفعل: ${label}. ده حجزك انت، فمفيش حجز جديد اتضاف. تحب تحوله لوقت تاني ولا تلغيه؟`;
+      }
+    }
+    // A stray number after a completed booking is a follow-up, not a menu choice (2026-12-15, live
+    // Arabic: a lone «2» after the confirmation got «مش فاهم قصدك برقم 2» — the bot disowning a number
+    // it had itself asked for). With a booking in hand the answer is the booking and its options.
+    {
+      const mineNow = getActiveAppointmentByPhone(msg.phone, activeClinic.id);
+      const bareNumber = /^\s*(?:رقم\s*)?[0-9٠-٩]{1,2}\s*[.؟!]?\s*$/.test(normalizeArabicLetters(userText));
+      const listOnTheTable = !!conversation.context.offeredSlots?.times?.length;
+      if (mineNow && bareNumber && !listOnTheTable) {
+        const label = `${dateLabel(mineNow.start_at, detectedLang)} ${
+          detectedLang === "en" ? "at" : "الساعة"
+        } ${formatTime12h(mineNow.start_at, detectedLang)}`;
+        return detectedLang === "en"
+          ? `Your appointment is booked: ${label}. There is no list to pick from now. If you want to move or cancel it, tell me.`
+          : `حجزك مؤكد: ${label}. مفيش قائمة اختيارات دلوقتي. لو تحب تغيّره أو تلغيه قولّي.`;
       }
     }
     // A bare acknowledgement on a thread that already has a confirmed appointment gets a short
@@ -4658,12 +6236,93 @@ async function handleTextMessageInner(
       }
       return nameReask(detectedLang, ctxYes.nameAskCount - 1);
     }
+    // A hold is not a choice (2026-12-15). The name completes a time the patient already chose; a slot
+    // the engine merely held — recovered after a glitch, or picked by the model — is not theirs, and
+    // the name must not turn it into a booking. It has to be the recorded choice.
     const heldSlot =
-      ctxYes.awaitingNameForSlot && conversation.context.name
-        ? (ctxYes.proposedSlot as { start_at: string; end_at: string } | undefined)
+      ctxYes.awaitingNameForSlot &&
+      conversation.context.name &&
+      !!ctxYes.proposedSlot?.start_at &&
+      (ctxYes as { chosenSlot?: ChosenSlot }).chosenSlot?.start_at === ctxYes.proposedSlot.start_at
+        ? (ctxYes.proposedSlot as { start_at: string; end_at: string })
         : undefined;
+    const lastBotLine =
+      [...(conversation.msgs ?? [])].reverse().find((m) => m.role === "assistant" && String(m.content ?? "").trim())
+        ?.content ?? null;
+    const botPrintedAList = clockTimesIn(lastBotLine).length > 1;
+    // A number that answers a question the bot just asked is never small talk (2026-12-15, live
+    // Arabic: the bot asked «أحجزلك الساعة 6:00؟» and «2» got "anything else?"). When a list is on the
+    // table and the number does not point at a time on it, the patient is shown the numbered list
+    // again instead of being dropped.
+    {
+      const bareNumber = /^\s*(?:رقم\s*)?[0-9٠-٩]{1,2}\s*[.؟!]?\s*$/.test(normalizeArabicLetters(userText));
+      if (
+        bareNumber &&
+        (ctxYes.offeredSlots?.times?.length ?? 0) > 0 &&
+        !bareNumberPick(userText, ctxYes.offeredSlots, activeClinic, conversation.context.doctorName ?? null)
+      ) {
+        const ask = askWhichTimeReply(
+          activeClinic,
+          null,
+          ctxYes.offeredSlots,
+          conversation.context.doctorName ?? null,
+          detectedLang,
+          true,
+        );
+        conversation.setState("choosing_slot");
+        conversation.msgs.push({ role: "assistant", content: ask });
+        persistConversation(msg.phone, activeClinic.id, conversation);
+        logger.info({ phone: maskPhone(msg.phone), said: userText }, "a number that matched no time on the list — showing the numbered list");
+        return ask;
+      }
+    }
+    const numberedPick = bareNumberPick(
+      userText,
+      ctxYes.offeredSlots,
+      activeClinic,
+      conversation.context.doctorName ?? null,
+    );
+    if (numberedPick) {
+      // The number is the patient naming a time, so it books here: nothing else in the turn may spend
+      // or clear a choice the patient has just written (2026-12-15).
+      recordChoice(conversation.context, numberedPick, userText, "named", ctxYes.offeredSlots);
+      conversation.context.proposedSlot = numberedPick;
+      // The time is settled now, so the name is the only thing left, and it is asked for here rather
+      // than before (2026-12-15): the record holds the patient's own number, so the name completes it.
+      if (!conversation.context.name) {
+        ctxYes.awaitingNameForSlot = true;
+        conversation.setState("collecting_details");
+        persistConversation(msg.phone, activeClinic.id, conversation);
+        const when = `${dateLabel(numberedPick.start_at, detectedLang)} ${
+          detectedLang === "en" ? "at" : "الساعة"
+        } ${formatTime12h(numberedPick.start_at, detectedLang)}`;
+        const question =
+          detectedLang === "en"
+            ? `I'll book ${when}. What name shall I put on the appointment?`
+            : `هحجزلك ${when}. اسم حضرتك إيه؟`;
+        conversation.msgs.push({ role: "assistant", content: question });
+        return question;
+      }
+      try {
+        await commitBooking(msg.phone, conversation.context, activeClinic);
+        conversation.setState("done");
+        ctxYes.offeredSlots = undefined;
+        conversation.context.proposedSlot = undefined;
+        persistConversation(msg.phone, activeClinic.id, conversation);
+        const appt = getActiveAppointmentByPhone(msg.phone, activeClinic.id);
+        const header = bookingDoneHeader(conversation.context, detectedLang);
+        logger.info({ phone: maskPhone(msg.phone), slot: numberedPick.start_at }, "booked the time the patient numbered");
+        return appt ? ensureConfirmationDetails(header, appt, activeClinic, detectedLang) : header;
+      } catch (err) {
+        if (!(err instanceof SlotChoiceRequiredError) && (err as Error)?.name !== "AppointmentConflictError") {
+          logger.warn({ phone: maskPhone(msg.phone), err: (err as Error)?.message }, "the numbered time did not book");
+        }
+      }
+    }
     const choice =
-      heldSlot
+      numberedPick
+        ? { slot: numberedPick, source: "named" as const }
+        : heldSlot
         ? { slot: heldSlot, source: "held" as const }
         : bareYesChoice(
             conversation.state,
@@ -4672,13 +6331,80 @@ async function handleTextMessageInner(
             activeClinic,
             conversation.context.doctorName ?? null,
             userText,
+            lastBotLine,
           );
+    // A bare yes to a list of times chooses nothing (2026-12-15, final acceptance). The patient was
+    // told 5:00, 6:00 and 6:30 were free, said "book it anyway" — and the engine booked 5:00, the
+    // first of them. Nothing is held, so the answer is the question: which one?
+    {
+      const openTimes = ctxYes.offeredSlots?.times ?? [];
+      // A patient who answers the same question with a yes a second time gets a numbered list instead
+      // of the same sentence (2026-12-15, live Arabic loop).
+      const askedAlready = /تحب أنهي وقت|Which time suits you|تحب أنهي واحد|اكتبلي رقم الوقت|Send the number/i.test(
+        String(lastBotLine ?? ""),
+      );
+      if (
+        !choice &&
+        !heldSlot &&
+        isBareYes(userText) &&
+        openTimes.length > 1 &&
+        (botPrintedAList || !ctxYes.proposedSlot || askedAlready)
+      ) {
+        // A patient who keeps affirming gets a different sentence each time, and after three tries the
+        // chat goes to the staff rather than round again (2026-12-15: a patient who only said «أيوه»
+        // was asked which time, then which time again, and never booked). The count belongs to a run of
+        // affirmations only, and only to this question.
+        const askCount = Number((ctxYes as { whichTimeAskCount?: number }).whichTimeAskCount ?? 0) + 1;
+        (ctxYes as { whichTimeAskCount?: number }).whichTimeAskCount = askCount;
+        if (askCount > 3) {
+          (ctxYes as { whichTimeAskCount?: number }).whichTimeAskCount = 0;
+          conversation.clearChoice();
+          persistConversation(msg.phone, activeClinic.id, conversation);
+          return queueMissingInformation(msg, detectedLang);
+        }
+        const lead =
+          askCount === 1
+            ? ""
+            : detectedLang === "en"
+              ? askCount === 2
+                ? "Sorry, to be clear: "
+                : "One more time: "
+              : askCount === 2
+                ? "معلش، أوضح تاني: "
+                : "آخر مرة: ";
+        const ask =
+          lead +
+          askWhichTimeReply(
+            activeClinic,
+            ctxYes.proposedSlot as { start_at: string; end_at: string } | undefined,
+            ctxYes.offeredSlots,
+            conversation.context.doctorName ?? null,
+            detectedLang,
+            askCount > 1,
+          );
+        ctxYes.proposedSlot = undefined;
+        conversation.clearChoice();
+        conversation.setState("choosing_slot");
+        conversation.msgs.push({ role: "assistant", content: ask });
+        persistConversation(msg.phone, activeClinic.id, conversation);
+        logger.info(
+          { phone: maskPhone(msg.phone), offered: openTimes.length },
+          "a bare yes to a list of times — asking which one",
+        );
+        return ask;
+      }
+    }
     // A yes to a time that has gone is answered, never quietly redirected to the next one.
+    // A bare yes answers the ONE time on the table (2026-12-15). The first time of a printed list is
+    // not on the table: taking it asked the patient «أحجزلك ... الساعة 5:00؟» for a time they never
+    // named, and the Arabic run never got past that confirmation.
+    const singleOfferedTime =
+      (ctxYes.offeredSlots?.times?.length ?? 0) === 1 ? ctxYes.offeredSlots?.times?.[0] : undefined;
     const askedAbout =
       choice === null && isBareYes(userText)
         ? (ctxYes.proposedSlot as { start_at: string; end_at: string } | undefined) ??
-          (ctxYes.offeredSlots?.times?.[0]
-            ? slotAt(String(ctxYes.offeredSlots.day), ctxYes.offeredSlots.times[0], activeClinic)
+          (singleOfferedTime
+            ? slotAt(String(ctxYes.offeredSlots.day), singleOfferedTime, activeClinic)
             : undefined)
         : undefined;
     if (choice || askedAbout) {
@@ -4713,6 +6439,9 @@ async function handleTextMessageInner(
       let heldForName = false;
       if (choice && !conversation.context.name) {
         ctxYes.proposedSlot = yesSlot;
+        // The patient agreed to this one time: record it here, where the machine accepts it, so the
+        // name that comes next has a choice to complete rather than a bare hold (2026-12-15).
+        recordChoice(conversation.context, yesSlot, userText, choiceSourceKeeping(conversation.context, yesSlot, userText));
         ctxYes.awaitingNameForSlot = true;
         conversation.setState("collecting_details");
         persistConversation(msg.phone, activeClinic.id, conversation);
@@ -4723,6 +6452,7 @@ async function handleTextMessageInner(
       } else if (choice) {
         ctxYes.awaitingNameForSlot = false;
         ctxYes.proposedSlot = yesSlot;
+        recordChoice(conversation.context, yesSlot, userText, choiceSourceKeeping(conversation.context, yesSlot, userText));
         let wrote = false;
         try {
           await commitBooking(msg.phone, conversation.context, activeClinic);
@@ -4836,6 +6566,8 @@ async function handleTextMessageInner(
       const afterAsked = pool.filter((s2) => s2.start_at >= yesSlot.start_at);
       const next = (afterAsked.length ? afterAsked : pool).slice(0, 3);
       if (next.length) ctxYes.offeredSlots = { day, times: next.map((s2) => s2.start_at.slice(11, 16)) };
+      // The list is the question now; nothing on it is the patient's choice yet (2026-12-15).
+      conversation.clearChoice();
       persistConversation(msg.phone, activeClinic.id, conversation);
       const asked = formatTime12h(yesSlot.start_at, detectedLang);
       if (!next.length) {
@@ -4998,6 +6730,34 @@ async function handleTextMessageInner(
   // A promise only a human can keep is cut here, and the confirmation is completed from the
   // appointment row so a thin model answer can never leave out doctor, time or price.
   result = stripUnbackedPromise(result, detectedLang);
+  // A reply may not claim the patient chose a time the record does not hold (2026-12-15).
+  result = stripUnclaimedChoice(
+    result,
+    conversation.context.chosenSlot ?? null,
+    askWhichTimeReply(
+      activeClinic,
+      conversation.context.proposedSlot ?? null,
+      conversation.context.offeredSlots,
+      conversation.context.doctorName ?? null,
+      detectedLang,
+    ),
+  );
+  // A relative day word in the model's own sentence must match the slot it is about (2026-12-15, E).
+  // Live: «موعد الساعة 10:00 صباحاً متاح اليوم بكل سرور» for a slot on 16 December, sent as-is.
+  {
+    const slotForDay = conversation.context.chosenSlot ?? conversation.context.proposedSlot ?? null;
+    const slotDay = String((slotForDay as { start_at?: string } | null)?.start_at ?? "").slice(0, 10);
+    if (slotDay && typeof result.reply === "string") {
+      const fixed = fixRelativeDayWords(
+        result.reply,
+        slotDay,
+        todayInZone(activeClinic.tz),
+        detectedLang === "en" ? "en" : "ar",
+        dateLabel(slotDay, detectedLang),
+      );
+      if (fixed !== result.reply) result = { ...result, reply: fixed };
+    }
+  }
 
   // The name was captured this turn, or the patient gave it on an earlier turn: either way, asking
   // for it again reads as not listening. Live 2026-12-10: the patient said «اسمي أحمد» once and was
@@ -5005,6 +6765,31 @@ async function handleTextMessageInner(
   if (capturedNameThisTurn || conversation.context.name) {
     const withoutAsk = dropRepeatedNameRequest(result.reply, detectedLang);
     if (withoutAsk !== result.reply) result = { ...result, reply: withoutAsk };
+  }
+  // The name comes after a time exists (2026-12-15, live Arabic). Asking for it while a list is on
+  // the table collected a name with nothing chosen, and the flow then asked which time, then asked
+  // which time again: «من فضلك ما اسمك الكريم؟» → «أحمد حسن» → «تحب أنهي وقت؟» → «أيوه» → the same
+  // question. Nothing is settled here, so the patient is asked for a time instead.
+  if (!conversation.context.chosenSlot && !conversation.context.proposedSlot && result.action !== "escalate") {
+    const asksName = /(?:اسمك|اسم حضرتك|الاسم الكريم|ما هو اسمك|قول اسمك|اكتب اسمك|your name|what is your name|may i have your name)/i.test(
+      String(result.reply ?? ""),
+    );
+    if (asksName) {
+      const offeredTimes = conversation.context.offeredSlots?.times ?? [];
+      result = {
+        ...result,
+        action: "reply",
+        slot: null,
+        reply: askWhichTimeReply(
+          activeClinic,
+          null,
+          conversation.context.offeredSlots,
+          conversation.context.doctorName ?? null,
+          detectedLang,
+          offeredTimes.length > 1,
+        ),
+      } as typeof result;
+    }
   }
 
   // The model's own extraction counts as a name: a yes is only re-asked when no name is known at all.
@@ -5024,9 +6809,35 @@ async function handleTextMessageInner(
   ) {
     const yesSlot = result.slot;
     const nameNow = conversation.context.name ?? modelSaidName;
+    // A bare yes chooses nothing when the turn printed several times (2026-12-15, final acceptance):
+    // the patient agreed, but not to one time. Ask which, and write nothing.
+    {
+      const timesInReply = (String(result.reply ?? "").match(/\d{1,2}[:.]\d{2}/g) ?? []).length;
+      const offeredList = conversation.context.offeredSlots?.times ?? [];
+      if (isBareYes(userText) && (timesInReply > 1 || offeredList.length > 1)) {
+        const ask = askWhichTimeReply(
+          activeClinic,
+          yesSlot,
+          conversation.context.offeredSlots,
+          conversation.context.doctorName ?? null,
+          detectedLang,
+        );
+        conversation.context.proposedSlot = yesSlot;
+        conversation.clearChoice();
+        conversation.setState("choosing_slot");
+        conversation.msgs.push({ role: "assistant", content: ask });
+        persistConversation(msg.phone, activeClinic.id, conversation);
+        logger.info(
+          { phone: maskPhone(msg.phone), offered: Math.max(timesInReply, offeredList.length) },
+          "a bare yes over several times — asking which one",
+        );
+        return ask;
+      }
+    }
     if (nameNow) {
       conversation.context.name = nameNow;
       conversation.context.proposedSlot = yesSlot;
+      recordChoice(conversation.context, yesSlot, userText, choiceSourceKeeping(conversation.context, yesSlot, userText));
       try {
         await commitBooking(msg.phone, conversation.context, activeClinic);
         conversation.setState("done");
@@ -5136,7 +6947,23 @@ async function handleTextMessageInner(
     const replyIsAcknowledgment =
       isBareYes(result.reply) || /^\s*(?:تمام|طيب|ماشي|حاضر|ok|okay|sure|fine)[.!،\s]*$/i.test(result.reply);
     const mayOffer = (replyIsAcknowledgment || replyAsksAboutTime) && !replyAsksSomethingElse;
-    if (namedDay && mayOffer && namedDay.date >= nowNaiveInZone(tz).slice(0, 10) && !asksForTime && !namesDay) {
+    // A patient who asked to book without naming a time is asked which time, or reminded of the time
+    // already held, never shown a ladder of slots out of nowhere (2026-12-14, live on 011).
+    // "Which day and time?" is only the right question when the patient named neither. A day that
+    // is named must be answered about, not asked back (2026-12-14).
+    const bookingWithoutTime =
+      /(?:احجز|أحجز|حجز|book)/iu.test(userText) && !statedClockTime(userText) && !parseTargetDate(userText, tz);
+    if (namedDay && mayOffer && bookingWithoutTime) {
+      const heldNow = (conversation.context as { proposedSlot?: { start_at: string; end_at: string } }).proposedSlot;
+      result = {
+        ...result,
+        reply: heldNow
+          ? heldTimeAsk(heldNow.start_at, detectedLang, conversation.context)
+          : detectedLang === "en"
+            ? "Sure, which day and time suit you?"
+            : "تمام، تحب أنهي يوم والساعة؟",
+      };
+    } else if (namedDay && mayOffer && namedDay.date >= nowNaiveInZone(tz).slice(0, 10) && !asksForTime && !namesDay) {
       const openSlots = listAvailableSlots(namedDay.date, activeClinic, conversation.context.doctorName ?? null).slice(0, 3);
       const label = dateLabel(namedDay.date, detectedLang);
       const times = openSlots.map((s) => formatTime12h(s.start_at, detectedLang)).join(detectedLang === "en" ? ", " : "، ");
@@ -5225,7 +7052,7 @@ async function handleTextMessageInner(
       conversation.context.doctorName ?? null,
       userText,
       detectedLang,
-      new Date(),
+      new Date(engineNowMs()),
       conversation.msgs
         .filter((m) => m.role === "user")
         .slice(0, -1)
@@ -5234,6 +7061,14 @@ async function handleTextMessageInner(
         .join(" "),
       (info) => {
         recordedOfferThisTurn = true;
+        // The list the patient is choosing from, as it stands after this turn: the same times across
+        // the turns of one choice (2026-12-15).
+        choiceTrace("offer-list", {
+          where: "sanitize",
+          day: info.day,
+          times: info.times,
+          previous: (conversation.context.offeredSlots as { times?: string[] } | undefined)?.times ?? null,
+        });
         conversation.context.offeredSlots = info;
         // The bot just printed times for another day: it is no longer asking about the slot it was
         // confirming, so a yes now means the list it printed (2026-12-11). Without this the
@@ -5243,10 +7078,17 @@ async function handleTextMessageInner(
           conversation.context.proposedSlot = undefined;
         }
       },
+      (conversation.context.offeredSlots as { day?: string } | undefined)?.day ?? null,
+      (conversation.context.offeredSlots as { times?: string[] } | undefined)?.times ?? null,
     );
     if (cleaned) result = { ...result, reply: cleaned };
     const honest = stripFalseCompletionClaim(result.reply ?? "");
     if (honest) result = { ...result, reply: honest };
+    // The record must match the screen (2026-12-15, c7 live). When the model books one of three
+    // offered times and the reply names only that one, the stored offer list has to become that one
+    // time: a bare yes resolves against what is stored, so a store of three behind a screen of one
+    // sent the next turn back to "which time?" and looped. This is the choke point for every writer.
+
     const addressed = ensureAddressOnLocationQuestion(
       result.reply ?? "",
       userText,
@@ -5314,6 +7156,14 @@ async function handleTextMessageInner(
         activeClinic.doctors?.[0]?.name ?? null,
         detectedLang,
       );
+      // What the patient was SHOWN and what a bare yes resolves against must be the same set
+      // (2026-12-15, c7). This guard narrows the reply to one time; the stored offer list used to
+      // stay at three, so the next «أيوه» resolved against three times the patient had never been
+      // shown and booked the first of them. The shown set and the stored set are now the same time.
+      const shownDay = first.start_at.slice(0, 10);
+      conversation.context.offeredSlots = { day: shownDay, times: [first.start_at.slice(11, 16)] };
+      conversation.context.proposedSlot = { start_at: first.start_at, end_at: first.end_at };
+      persistConversation(msg.phone, activeClinic.id, conversation);
     } else {
       const nearest = upcoming
         .slice(0, 3)
@@ -5370,31 +7220,40 @@ async function handleTextMessageInner(
       if (revalidateSlot(wantedFull, activeClinic, conversation.context.doctorName ?? null)) {
         conversation.context.proposedSlot = wantedFull;
         setSession(activeClinic.id, msg.phone, conversation);
+        // The hold has to be in the database, not only in the process: the next turn may be served
+        // by another worker, and a hold the name cannot find is a question with no answer behind it
+        // (2026-12-15 — the English name turn found nothing held and booked nothing).
+        persistConversation(msg.phone, activeClinic.id, conversation);
         logger.info({ phone: maskPhone(msg.phone), wanted }, "model claimed a booking the engine did not write; slot still free");
         // The model told the patient they are booked and the time really is free, so the engine writes
         // the appointment instead of contradicting the sentence it just sent (2026-12-13).
         if (conversation.context.name) {
-          try {
-            await commitBooking(msg.phone, conversation.context, activeClinic);
-            conversation.setState("done");
-            conversation.context.proposedSlot = undefined;
-            (conversation.context as { offeredSlots?: unknown }).offeredSlots = undefined;
-            persistConversation(msg.phone, activeClinic.id, conversation);
-            const wrote = getActiveAppointmentByPhone(msg.phone, activeClinic.id);
-            if (wrote) {
-              result.reply = ensureConfirmationDetails(
-                bookingDoneHeader(conversation.context, detectedLang),
-                wrote,
-                activeClinic,
-                detectedLang,
+          const chosenNow = (conversation.context as { chosenSlot?: ChosenSlot }).chosenSlot;
+          // Only a time the patient chose is made true here (2026-12-15): the model's claim is not
+          // a choice, and writing it is how a time nobody picked became a booking.
+          if (chosenNow && chosenNow.start_at === wantedFull.start_at) {
+            try {
+              await commitBooking(msg.phone, conversation.context, activeClinic);
+              conversation.setState("done");
+              conversation.context.proposedSlot = undefined;
+              (conversation.context as { offeredSlots?: unknown }).offeredSlots = undefined;
+              persistConversation(msg.phone, activeClinic.id, conversation);
+              const wrote = getActiveAppointmentByPhone(msg.phone, activeClinic.id);
+              if (wrote) {
+                result.reply = ensureConfirmationDetails(
+                  bookingDoneHeader(conversation.context, detectedLang),
+                  wrote,
+                  activeClinic,
+                  detectedLang,
+                );
+                return result.reply;
+              }
+            } catch (err) {
+              logger.warn(
+                { phone: maskPhone(msg.phone), err: (err as Error)?.message },
+                "a claimed booking could not be written",
               );
-              return result.reply;
             }
-          } catch (err) {
-            logger.warn(
-              { phone: maskPhone(msg.phone), err: (err as Error)?.message },
-              "a claimed booking could not be written",
-            );
           }
         }
         result.reply =
@@ -5453,12 +7312,90 @@ async function handleTextMessageInner(
     } catch {}
   }
 
+  // A held time is the patient's choice (2026-12-15): a later booking request that names no time keeps
+  // it, and the model's ladder of other openings does not replace it. This runs before the handoff
+  // bookkeeping so neither branch can lose the slot.
+  if (isBookingRequestText(userText) && !statedClockTime(userText)) {
+    // The hold may live in the session or in the persisted row (they are not always the same object).
+    const heldNow =
+      (conversation.context as { proposedSlot?: { start_at: string; end_at: string } }).proposedSlot ??
+      (getConversationStateAnyForm(msg.phone, activeClinic.id)?.context as { proposedSlot?: { start_at: string; end_at: string } } | undefined)
+        ?.proposedSlot;
+    if (heldNow) {
+      result.reply = heldTimeAsk(heldNow.start_at, detectedLang, conversation.context);
+    }
+  }
+
   // A turn that told the patient a person will reply is a handoff: it is remembered in the same
   // context that gets persisted, so the next bare name does not book behind that promise
   // (2026-12-13, verifier: five "yes" gave the handoff line, then «محمود» wrote 15:30).
   if (typeof result.reply === "string" && HANDOFF_PROMISE.test(result.reply)) {
-    clearHoldForHandoff(conversation.context);
-    if (conversation.state === "collecting_details") conversation.setState("welcome");
+    // A request to book is a booking, in whatever words it arrives (2026-12-14, parent). A promise
+    // that a person will reply is never the answer to one: the engine answers the booking itself and
+    // the chat is not handed off, so the patient's next «؟» or «.» is still a live conversation.
+    const ctxBooking = conversation.context as {
+      proposedSlot?: unknown;
+      offeredSlots?: unknown;
+      awaitingNameForSlot?: boolean;
+      awaitingServiceForSlot?: boolean;
+    };
+    // A chat that is mid-booking is a booking context even when this particular message is a «؟» or
+    // a «.»: the patient is in the middle of booking, so a promise that a human will reply is not the
+    // answer (2026-12-15, live model: a booking conversation drifted into the handoff twice in a row).
+    // The session and the persisted row are not always the same object: read both.
+    const persistedBooking = (getConversationStateAnyForm(msg.phone, activeClinic.id)?.context ?? {}) as typeof ctxBooking;
+    const midBooking = [ctxBooking, persistedBooking].some(
+      (c) => Boolean(c.proposedSlot || c.offeredSlots || c.awaitingNameForSlot || c.awaitingServiceForSlot),
+    );
+    if (isBookingRequestText(userText)) {
+      // Remember that this chat is a booking chat (2026-12-15): a booking request with no time holds
+      // no slot, so the flags above are empty, and the next «؟» must still not be answered with a
+      // promise that a human will reply.
+      (conversation.context as { bookingIntent?: boolean }).bookingIntent = true;
+    }
+    const bookingChat = Boolean((conversation.context as { bookingIntent?: boolean }).bookingIntent);
+    if (isBookingRequestText(userText) || midBooking || bookingChat) {
+      // The chat is live again: nothing about a request to book is inert (2026-12-14).
+      (conversation.context as { handedOff?: boolean; nameLoopHandedOff?: boolean }).handedOff = false;
+      (conversation.context as { nameLoopHandedOff?: boolean }).nameLoopHandedOff = false;
+      // Keep whatever time the patient already put on the table: a booking request that names no
+      // time is not a reason to forget the 6 PM he asked for two messages ago.
+      const heldNow = (conversation.context as { proposedSlot?: { start_at: string; end_at: string } }).proposedSlot;
+      result.reply =
+        holdStatedTimeForBooking(msg, userText, detectedLang) ??
+        (heldNow
+          ? heldTimeAsk(heldNow.start_at, detectedLang, conversation.context)
+          : detectedLang === "en"
+            ? "Sure — which day and time suit you?"
+            : "تمام، تحب أنهي يوم والساعة؟");
+    } else {
+      // A promise a person will reply releases the hold — but only when the patient actually said
+      // something. A «؟» or a «.» draws the same model line, and it must not throw away the time he
+      // already asked for (2026-12-14).
+      const substance = String(userText ?? "").replace(/[.؟?!،,\s\u061F]/g, "");
+      if (substance.length > 0) {
+        clearHoldForHandoff(conversation.context);
+        if (conversation.state === "collecting_details") conversation.setState("welcome");
+      } else {
+        (conversation.context as { handedOff?: boolean }).handedOff = true;
+      }
+    }
+  }
+
+  // The same line twice in a row is a bug a patient can see (2026-12-14 live on 011: the handoff
+  // line went out twice, verbatim, with nothing between). If this turn's reply repeats the last
+  // thing the patient saw, say something that moves the conversation instead.
+  {
+    const previous = lastAssistantAtTurnStart;
+    if (typeof result.reply === "string" && previous && result.reply.trim() === String(previous).trim()) {
+      // Keep what the turn actually says — the offered times, the question — and make it new.
+      // Replacing the line wholesale threw away the substance (2026-12-14: a bare name got
+      // "I'm still here…" instead of the openings on the table).
+      result.reply = detectedLang === "en" ? `To be clear: ${result.reply}` : `معلش، أوضح تاني: ${result.reply}`;
+    }
+    if (typeof result.reply === "string") {
+      (conversation.context as { lastSentReply?: string }).lastSentReply = result.reply;
+    }
   }
 
   // A restart must not make the patient answer twice, or lose the slot on the table (2026-12-11).
@@ -5501,14 +7438,33 @@ async function handleTextMessageInner(
     setHumanTakeover(msg.phone, false, activeClinic.id);
     // Keep the session and its context: dropping them made the bot forget the doctor the
     // patient had just chosen and ask for it again (seen live with a Gemini 429).
+    // The whole context is kept, and the state with it (2026-12-15, c5). This used to write a
+    // reduced context (name, doctor, history) under state "welcome", which threw away the held time,
+    // the offer list, the refused times and the glitch flag. The next message was then parsed from
+    // nothing: a bare «11» became a handoff, and because the flag was lost the escalate stuck and the
+    // booking vanished. A failed turn must leave the conversation exactly where it was.
+    (conversation.context as { lastWasGlitch?: boolean }).lastWasGlitch = true;
+    // The in-memory context is what the next turn reads first, and the flow machine has just set
+    // handedOff on it. Clearing only the stored copy left the chat inert: the next message took the
+    // "promised a person" gate and answered the same handoff (c5).
+    (conversation.context as { handedOff?: boolean }).handedOff = false;
     setSession(activeClinic.id, msg.phone, conversation);
     upsertConversationState(
       msg.phone,
       {
-        state: "welcome",
+        // The flow machine raises its own escalate while the model is failing, so the state it hands
+        // back here is often "escalate". Preserving that parks the chat with staff for good (c5);
+        // forcing "welcome" restarts it and loses the booking. Keep the conversation where it was:
+        // mid-booking if a time is on the table, otherwise the greeting.
+        state: (conversation.state === "escalate"
+          ? conversation.context.proposedSlot || conversation.context.offeredSlots
+            ? "choosing_slot"
+            : "welcome"
+          : conversation.state) as never,
         context: {
-          name: conversation.context.name,
-          doctorName: conversation.context.doctorName,
+          ...conversation.context,
+          humanTakeover: false,
+          handedOff: false,
           history: conversation.msgs ? conversation.msgs.map((m) => ({ role: m.role, content: m.content })) : [],
         },
       },
@@ -5517,8 +7473,13 @@ async function handleTextMessageInner(
     // The line promises a person, and the wrapper records this message as skipped for staff
     // (recordSilentMessage, silentReason "skipped"), so one failure leaves one honest handoff and one
     // queue entry. No retry loop, no duplicate row (2026-12-12).
-    result.reply = transientReply(detectedLang);
-    (conversation.context as { lastWasGlitch?: boolean }).lastWasGlitch = true;
+    // A provider glitch is not a handoff (2026-12-15, parent): the chat stays with the bot, so telling
+    // the patient a human was told is a promise the system has just decided not to keep. Say the
+    // honest thing and let the next turn try again. Staff still see the skipped message in the portal.
+    result.reply =
+      detectedLang === "en"
+        ? "Something went wrong on my side just now — give me a moment and try again."
+        : "حدث خطأ مؤقت عندي، حاول تاني بعد شوية.";
     setSession(activeClinic.id, msg.phone, conversation);
     return result.reply;
   }
@@ -5607,9 +7568,13 @@ async function handleTextMessageInner(
   {
     const fact = (conversation.context as any).namedTimeFact as { label?: string; free?: boolean; taken?: boolean } | undefined;
     if (fact && fact.free === false && fact.taken === true && fact.label && typeof result.reply === "string") {
-      result.reply = ensureTakenClause(result.reply, fact.label);
+      result.reply = ensureTakenClause(result.reply, fact.label, detectedLang);
     }
     if (fact) (conversation.context as any).namedTimeFact = undefined;
+  }
+  // The clinic is never described as having nobody who can help (2026-12-15, final acceptance).
+  if (typeof result.reply === "string" && result.reply) {
+    result.reply = replaceNoSpecialistClaim(result.reply, activeClinic.doctors ?? [], detectedLang);
   }
   // A doctor the patient never named is never refused (2026-12-13 real-model English pass): the model
   // answered "Who is the doctor there? Is she good?" with "There isn't a doctor by that name here."
@@ -5735,6 +7700,29 @@ async function handleTextMessageInner(
  * Log-safe identifier for a phone number (review L2): the last four digits, so an operator can
  * follow one conversation without the log holding a patient's number.
  */
+/**
+ * The last word on a name question (2026-12-25, parent): a name may only be asked for when a hold
+ * carries a day and a time. Whatever produced the text, a name question without a hold is replaced by
+ * an answer and a booking offer, in the conversation's language. Exported so the gate can be tested
+ * on its own, and used at the one place every reply passes through.
+ */
+export function gateNameQuestion(reply: string, hasHoldWithSlot: boolean, patientText: string): string {
+  if (typeof reply !== "string" || !reply.trim()) return reply;
+  const nameQuestion = /(?:اسم\s+حضرتك|اسمك|الاسم\s+الكامل|الاسم\s+بالكامل|باسم\s+مين|على\s+اسم\s+مين|أحطه\s+باسم|أحطها\s+باسم|اكتب\s+اسم|قولّي\s+اسم|your\s+(?:full\s+)?name|what\s+name|whose\s+name|the\s+name\s+to\s+put|name\s+to\s+(?:put|book)|name\s+for\s+the\s+booking)/iu;
+  if (!nameQuestion.test(reply) || hasHoldWithSlot) return reply;
+  const lang = /[\u0600-\u06FF]/.test(String(patientText ?? "")) ? "ar" : "en";
+  const kept = reply
+    .split(/(?<=[.!؟?])\s+/u)
+    .filter((sentence) => !nameQuestion.test(sentence))
+    .join(" ")
+    .trim();
+  const offer = lang === "ar" ? "تحب أحجزلك أقرب ميعاد؟" : "Would you like me to book you the nearest appointment?";
+  if (kept) return `${kept} ${offer}`;
+  return lang === "ar"
+    ? "الدكتور هو اللي يشوف الحالة الأول. تحب أحجزلك أقرب ميعاد؟"
+    : "The doctor needs to see you first. Would you like me to book you the nearest appointment?";
+}
+
 function maskPhone(phone: string | null | undefined): string {
   const digits = String(phone ?? "").replace(/\D/g, "");
   return digits.length >= 4 ? `***${digits.slice(-4)}` : "***";
@@ -6163,6 +8151,7 @@ export function createApp({ inboundUploadDeadlineMs }: { inboundUploadDeadlineMs
       breaks,
       min_lead_minutes,
       booking_horizon_days,
+      queue_mode,
       tz,
       reminder_leads,
     } = req.body as {
@@ -6178,6 +8167,7 @@ export function createApp({ inboundUploadDeadlineMs }: { inboundUploadDeadlineMs
       breaks?: any[];
       min_lead_minutes?: number;
       booking_horizon_days?: number;
+      queue_mode?: number | boolean | string;
       tz?: string;
       reminder_leads?: number[];
     };
@@ -6252,6 +8242,8 @@ export function createApp({ inboundUploadDeadlineMs }: { inboundUploadDeadlineMs
       ...(Array.isArray(reminder_leads)
         ? { reminder_leads: reminder_leads.map(Number).filter((n) => Number.isFinite(n) && n > 0) }
         : {}),
+      // Queue mode is the clinic's own choice (2026-12-21): 1 = turns, 0 = appointments.
+      ...(queue_mode !== undefined ? { queue_mode: queue_mode === true || queue_mode === "1" || queue_mode === 1 ? 1 : 0 } : {}),
     });
 
     if (working_hours) {
@@ -7078,6 +9070,46 @@ export function createApp({ inboundUploadDeadlineMs }: { inboundUploadDeadlineMs
     });
 
     res.json({ ok: true, called: nextAppt });
+  });
+
+  // ---- Queue mode (2026-12-21): a clinic that runs on turns sees its queue in number order and
+  // calls the next patient. Separate from the appointment panel above, which orders by slot time.
+  app.get("/api/portal/queue", (req, res) => {
+    const clinic = getClinicById(clinicScope(req));
+    if (!clinic) return res.status(404).json({ error: "Clinic not found" });
+    const day = typeof req.query.day === "string" && req.query.day ? req.query.day : queueNow(clinic).day;
+    expireMissed(clinic, day);
+    const tickets = openQueue(clinic, day).map((ticket) => ({
+      id: ticket.id, number: ticket.number, name: ticket.name, phone: ticket.phone, status: ticket.status,
+      ahead: aheadOf(ticket), estimate_at: estimateClock(clinic, ticket),
+    }));
+    res.json({ ok: true, queue_mode: Boolean(clinic.queue_mode), day, tickets, average_minutes: averageServiceMinutes(clinic, day) });
+  });
+
+  app.post("/api/portal/queue/call-next", (req, res) => {
+    const clinic = getClinicById(clinicScope(req));
+    if (!clinic) return res.status(404).json({ error: "Clinic not found" });
+    const called = callNext(clinic);
+    if (!called) return res.json({ ok: false, message: "لا يوجد أحد في الطابور" });
+    writeAudit({ clinic_id: clinic.id, phone: called.phone, action: "queue_call_next", event_source: "admin",
+      detail: { ticket: called.number, time: new Date().toISOString() } });
+    res.json({ ok: true, called });
+  });
+
+  app.post("/api/portal/queue/ticket-status", (req, res) => {
+    const clinic = getClinicById(clinicScope(req));
+    if (!clinic) return res.status(404).json({ error: "Clinic not found" });
+    const { id, status } = req.body as { id?: string; status?: string };
+    if (!id || !status) return res.status(400).json({ error: "id and status are required" });
+    const updated = setTicketStatus(clinic, id, status as never);
+    if (!updated) return res.status(409).json({ error: "that move is not allowed" });
+    res.json({ ok: true, ticket: updated });
+  });
+
+  app.post("/api/portal/queue/close", (req, res) => {
+    const clinic = getClinicById(clinicScope(req));
+    if (!clinic) return res.status(404).json({ error: "Clinic not found" });
+    res.json({ ok: true, dropped: closeQueue(clinic) });
   });
 
   /** Portal Overview Stats (Tenant-Isolated) */
@@ -8128,6 +10160,19 @@ export function createApp({ inboundUploadDeadlineMs }: { inboundUploadDeadlineMs
         .trim();
       if (bodyText.length === 0) {
         // A text message with no text in it: only zero-width characters and spaces (2026-12-11).
+        // An empty body is never a reason to speak first (2026-12-17 live: a system event with no
+        // words drew this notice to a stranger's chat seconds after pairing). Answer it only in a
+        // chat that already has a conversation on record — there, silence would be the surprise.
+        const emptyClinicId = eventClinicId(msg);
+        const knownChat = getConversationStateAnyForm(msg.phone, emptyClinicId);
+        if (!knownChat) {
+          logger.info(
+            { phone: maskPhone(msg.phone), clinic: emptyClinicId },
+            "empty body from a chat with no prior turn — staying silent",
+          );
+          res.json({ reply: "" });
+          return;
+        }
         res.json({ reply: EMPTY_TEXT_NOTICE });
         return;
       }
@@ -8139,6 +10184,10 @@ export function createApp({ inboundUploadDeadlineMs }: { inboundUploadDeadlineMs
       // are not supported." That is the 400 that put two glitch lines on his live thread
       // (2026-12-11 21:47 and 21:51), and it alternated because a turn only failed once the thread
       // already had an assistant reply in it.
+      // What the patient had already chosen, read before the turn can change it (2026-12-15).
+      const heldAtEntry = (getConversationStateAnyForm(msg.phone, logClinicId)?.context as {
+        proposedSlot?: { start_at: string; end_at: string };
+      } | undefined)?.proposedSlot;
       logMessage(logClinicId, msg.phone.replace(/@.*$/, ""), "in", inbound.msgText ?? "");
       // Turns are queued per clinic and served round-robin, so a burst at one clinic delays only
       // that clinic's own patients (2026-12-09).
@@ -8146,11 +10195,12 @@ export function createApp({ inboundUploadDeadlineMs }: { inboundUploadDeadlineMs
       const failedLang = failedText && !/[\u0600-\u06FF]/.test(failedText) ? "en" : "ar";
       const failedPhone = msg.phone.replace(/@.*$/, "");
       let reply = "";
+      const textTurnMeta: TextTurnMeta = {};
       try {
         // One conversation at a time: two messages from the same patient in a row must not race
         // (2026-12-13).
         const conversationKey = `${logClinicId}:${failedPhone}`;
-        reply = await turnQueue.run(logClinicId, () => handleTextMessage(inbound), conversationKey);
+        reply = await turnQueue.run(logClinicId, () => handleTextMessage(inbound, textTurnMeta), conversationKey);
       } catch (err) {
         // Nothing thrown while serving one patient may reach the caller as a hang or the process as
         // an unhandled rejection (2026-12-10). The queue overflow and any other failure (a busy or
@@ -8168,7 +10218,8 @@ export function createApp({ inboundUploadDeadlineMs }: { inboundUploadDeadlineMs
           // behind, or a count of the journal over-reports what was actually lost (2026-12-11).
           await new Promise((resolve) => setTimeout(resolve, 1500));
           try {
-            reply = await turnQueue.run(logClinicId, () => handleTextMessage(inbound));
+            delete textTurnMeta.engineAuthored;
+            reply = await turnQueue.run(logClinicId, () => handleTextMessage(inbound, textTurnMeta));
             finalErr = null;
           } catch (retryErr) {
             finalErr = retryErr;
@@ -8202,8 +10253,249 @@ export function createApp({ inboundUploadDeadlineMs }: { inboundUploadDeadlineMs
           reply = transientReply(failedLang);
         }
       }
+      // The last gate before a reply leaves the engine (2026-12-15, verifier): whatever path produced
+      // it, a reply that defers the patient to a human must have a row behind it. This catches the
+      // one-in-eleven case the earlier guard missed because a later rewrite changed the sentence
+      // after the guard had already looked at it.
+      if (typeof reply === "string" && reply.trim() && promisesStaffFollowUp(reply)) {
+        reply = backPromiseWithRow(reply, msg, logClinicId, inbound.msgText ?? "");
+      }
+      // The store follows the screen, whatever produced the reply (2026-12-15, c7): if the sentence
+      // prints a subset of the offered times, that subset is what a bare yes resolves against. This
+      // lives at the last gate because the earlier copy sat inside an `action === "reply"` branch and a
+      // model answering book-something walked past it.
+      if (!textTurnMeta.engineAuthored && typeof reply === "string" && reply.trim()) {
+        const rowNow = getConversationState(msg.phone, logClinicId);
+        const ctxNow = (rowNow?.context ?? {}) as { offeredSlots?: { day?: string; times?: string[] } };
+        const list = ctxNow.offeredSlots;
+        if (list?.times && list.times.length > 1) {
+          // The reply prints 12-hour times («9:00 صباحاً»), the store keeps 24-hour ("09:00"), so both
+          // spellings count as shown. Matching only the stored form narrowed the list to whichever
+          // times happened to have a leading zero already.
+          const printed = list.times.filter((t) => reply.includes(t) || reply.includes(t.replace(/^0/, "")));
+          if (printed.length >= 1 && printed.length < list.times.length) {
+            ctxNow.offeredSlots = { day: list.day ?? "", times: printed };
+            upsertConversationState(
+              msg.phone,
+              { state: (rowNow?.state ?? "choosing_slot") as never, context: ctxNow as Record<string, unknown> },
+              logClinicId,
+            );
+          }
+        }
+      }
+      // The last gate for a booking claim (2026-12-15, c7 live): a patient may not be told they are
+      // booked when no row exists. The earlier guard sits inside an `action === "reply"` branch, so a
+      // model that answered book-something walked past it and the patient read «حجز لك موعد» with
+      // nothing booked. This one is unconditional and checks the row, not the action.
+      if (typeof reply === "string" && reply.trim()) {
+        const claimsBookingDone =
+          /(?:تم\s+(?:حجز|تأكيد)\s*(?:الموعد|الحجز|حجزك|موعدك)?|حجزتلك|حجزت\s+لك|حجز\s+لك\s+موعد|your\s+(?:booking|appointment)\s+(?:has been|is)\s+(?:confirmed|booked)|I(?:'ve| have)?\s+booked)/i;
+        if (claimsBookingDone.test(reply) && !getActiveAppointmentByPhone(msg.phone, logClinicId)) {
+          const stripped = stripFalseCompletionClaim(reply) ?? reply;
+          reply = claimsBookingDone.test(stripped)
+            ? /[\u0600-\u06FF]/.test(String(inbound.msgText ?? ""))
+              ? "تمام، الحجز محتاج اسمك الأول: أحطه باسم مين؟"
+              : "Almost - I need your name before I can confirm it. What name shall I put on the booking?"
+            : stripped;
+        }
+      }
+      // The turn tried to book without a name: hold the slot and ask (2026-12-15).
+      {
+        const nameKey = `${logClinicId}:${msg.phone.replace(/@.*$/, "")}`;
+        if (nameNeededThisTurn.delete(nameKey) && !textTurnMeta.engineAuthored) {
+          reply = /[\u0600-\u06FF]/.test(String(inbound.msgText ?? ""))
+            ? "تمام، محتاج اسم حضرتك عشان أثبّت الحجز."
+            : "Sure — I need your name to confirm the booking.";
+        }
+      }
+      // A dead-end acknowledgement mid-booking is a lost patient (2026-12-15, final acceptance): the
+      // patient was shown times, gave a name, and read «تمام.» with nothing to answer. When the turn
+      // wrote nothing and the reply is a bare acknowledgement that names no time, ask which of the
+      // times actually offered.
+      if (!textTurnMeta.engineAuthored && typeof reply === "string" && !getActiveAppointmentByPhone(msg.phone, logClinicId)) {
+        const offeredCtx = getConversationStateAnyForm(msg.phone, logClinicId)?.context as
+          | { offeredSlots?: { day: string; times: string[] } }
+          | undefined;
+        const times = offeredCtx?.offeredSlots?.times ?? [];
+        const asksForName = /اسم|name/i.test(reply);
+        // An affirmation of a time the engine itself made («الموعد ده متاح») is the time on the
+        // table, not a dead end: it must never be replaced by a fresh list.
+        const affirms = /(?:^|[^\u0600-\u06FF])(?:متاح|available)/iu.test(reply) && !/(?:مش|غير|not)\s*متاح|not available|isn'?t available/i.test(reply);
+        const namesNoTime = !/\d{1,2}[:.]\d{2}/.test(reply);
+        // A reply that answers a question with a clinic fact is not a dead end (2026-12-16). Live
+        // Arabic: «السعر كام؟» mid-booking was answered «الكشف بـ 200 جنيه.», and this guard read that
+        // short sentence as an acknowledgement and replaced it with the menu question — the patient
+        // asked the price and heard the bot ask its own question again. A price, an address, the
+        // hours or the doctors answer the turn; the list stays on the table for the next one.
+        const statesFact =
+          /(?:\d+\s*(?:جنيه|ج\.م\.?|EGP|E£|LE|pounds?|USD|ريال|درهم)|\b(?:EGP|USD)\s*\d+|العنوان|address is|الدكاترة عندنا|الدكاتره عندنا|Our doctors|الدكتور هو|The doctor is|العيادة فاتحة|العيادة مقفولة|The clinic is open|The clinic is closed|ساعات العمل|working hours)/i.test(reply);
+        // The fact has to answer the turn, not merely appear in it (2026-12-16, verifier). A patient
+        // who asks how long a visit takes heard a price nobody asked for and lost the menu: the guard
+        // could see a fact, not that the fact was asked for. Both halves are now required: the reply
+        // states a clinic fact, and the patient's own message asked for that kind of fact.
+        const patientText = String(inbound.msgText ?? "");
+        // The patient's own words decide, not the shape a test used (2026-12-17, live): «مين الدكتور
+        // اللي موجود؟» and «اقصد اسمه ايه» asked about the doctor in the singular and as a pronoun, so
+        // neither counted as asking for a fact and a correct doctor list was replaced by the menu
+        // question. Opening hours had the same hole: «السبت فاتحين؟» answered with the hours sentence
+        // and then overwritten by «تحب أنهي وقت؟».
+        const askedForThatFact =
+          priceQuestionAsked(patientText) ||
+          /العنوان|فين العيادة|العياده فين|\baddress\b|where are you/i.test(patientText) ||
+          /ساعات العمل|بتفتحوا|بتفتح|بيفتح|بتقفلوا|لحد امتى|فاتحين|فاتحة|مفتوح|\bworking hours\b|\bopen\b|\bclose\b/i.test(patientText) ||
+          /الدكاترة|الدكاتره|الاطباء|الأطباء|الدكتور|الطبيب|دكتور|طبيب|\bdoctors?\b|\bphysicians?\b/i.test(patientText) ||
+          /(?:اقصد|يعني|قصدى|قصدك)\s*(?:اسمه|اسمها)|(?:اسمه|اسمها)\s*(?:ايه|إيه)/i.test(patientText);
+        // A short acknowledgement, or a general "would you like to book?" — both leave a patient who
+        // is mid-booking with nothing to answer about the times they were shown.
+        const bareAck =
+          !asksForName &&
+          !affirms &&
+          !(statesFact && askedForThatFact) &&
+          namesNoTime &&
+          ((reply.trim().length <= 60 && !/[?؟]/.test(reply)) ||
+            (/book|احجز|أحجز/i.test(reply) && reply.trim().length <= 140));
+        if (times.length > 0 && bareAck) {
+          const arabicAck = /[\u0600-\u06FF]/.test(String(inbound.msgText ?? ""));
+          const day = String(offeredCtx?.offeredSlots?.day ?? "");
+          const list = times
+            .slice(0, 3)
+            .map((t) => formatTime12h(`${day}T${t}:00`, arabicAck ? "ar" : "en"))
+            .join(arabicAck ? "، " : ", ");
+          reply = arabicAck ? `تحب أنهي وقت؟ عندي ${list}.` : `Which time suits you? I have ${list}.`;
+        }
+      }
+      // The turn tried to write a time it had already refused: say what is true (2026-12-15).
+      {
+        const refusedKey = `${logClinicId}:${msg.phone.replace(/@.*$/, "")}`;
+        const refusedSlot = refusedBookingThisTurn.get(refusedKey);
+        if (refusedSlot) {
+          refusedBookingThisTurn.delete(refusedKey);
+        }
+        if (refusedSlot && !textTurnMeta.engineAuthored) {
+          const arabic = /[\u0600-\u06FF]/.test(String(inbound.msgText ?? ""));
+          const refusedClinic = getClinicById(logClinicId);
+          const day = String(refusedSlot.start_at).slice(0, 10);
+          const openings = refusedClinic
+            ? listAvailableSlots(day, refusedClinic, null)
+                .filter((sl) => sl.start_at !== refusedSlot.start_at)
+                .slice(0, 3)
+                .map((sl) => formatTime12h(sl.start_at, arabic ? "ar" : "en"))
+            : [];
+          const when = `${dateLabel(refusedSlot.start_at, arabic ? "ar" : "en")} ${
+            arabic ? "الساعة" : "at"
+          } ${formatTime12h(refusedSlot.start_at, arabic ? "ar" : "en")}`;
+          reply = openings.length
+            ? arabic
+              ? `معلش، ${when} مش متاح. عندي ${openings.join("، ")}. تحب أنهي واحد؟`
+              : `Sorry, ${when} isn't available. I have ${openings.join(", ")}. Which one suits you?`
+            : arabic
+              ? `معلش، ${when} مش متاح. تحب أنهي يوم ووقت يناسبك؟`
+              : `Sorry, ${when} isn't available. Which day and time suit you?`;
+        }
+      }
+      // A reply that says the appointment is booked, when no appointment exists, is a lie the patient
+      // will discover at the desk (2026-12-15, verifier: «تم حجز موعدك» with the patient stored as
+      // «مريض»). Ask for the name instead.
+      const saysBooked =
+        typeof reply === "string" &&
+        (/تم حجز|حجزت لك|تم تأكيد الحجز|تم تسجيل حجز|booked|confirmed your appointment/i.test(reply) || claimsBooking(reply));
+      if (!textTurnMeta.engineAuthored && saysBooked && !getActiveAppointmentByPhone(msg.phone, logClinicId)) {
+        const arabic = /[\u0600-\u06FF]/.test(String(inbound.msgText ?? ""));
+        // The time being held is what the name completes. Asking for a name with nothing held is a
+        // dead end: the patient answers and there is still nothing to book (2026-12-15).
+        const heldNow = (getConversationStateAnyForm(msg.phone, logClinicId)?.context as {
+          proposedSlot?: { start_at: string; end_at: string };
+        } | undefined)?.proposedSlot;
+        if (heldNow?.start_at && heldNow?.end_at) {
+          markNameOwed(msg.phone, logClinicId, heldNow);
+          reply = arabic
+            ? "تمام، محتاج اسم حضرتك عشان أثبّت الحجز."
+            : "Sure — I need your name to confirm the booking.";
+        } else {
+          reply = arabic
+            ? "لسه محصلش حجز. تحب أحجزلك أنهي يوم والساعة كام؟"
+            : "Nothing is booked yet. Which day and time suit you?";
+        }
+      }
+      // A time the patient chose is never replaced by a ladder of other openings (2026-12-15): if a
+      // slot is held for this chat and the final reply offers several other times without the held
+      // one, the held time is what the turn is about. Last gate, so no branch can undo it.
+      if (!textTurnMeta.engineAuthored && typeof reply === "string" && reply.trim()) {
+        const held =
+          heldAtEntry ??
+          (getConversationStateAnyForm(msg.phone, logClinicId)?.context as {
+            proposedSlot?: { start_at: string; end_at: string };
+          } | undefined)?.proposedSlot;
+        const patientText = String(inbound.msgText ?? "");
+        // Only a bare "I want to book" keeps the held time: a message that names another day, or a
+        // time, is about that other day or time (2026-12-15 — this rule must not swallow a request
+        // for tomorrow when the held slot is today).
+        const aboutHeldOnly =
+          isBookingRequestText(patientText) &&
+          !statedClockTime(patientText) &&
+          !/(?:بكرة|بكره|غدا|غداً|اليوم|بعد بكرة|بعد بكره|الاحد|الأحد|الاتنين|الاثنين|الثلاث|الاربع|الأربع|الخميس|الجمعه|الجمعة|السبت|يناير|فبراير|مارس|ابريل|مايو|يونيو|يوليو|اغسطس|سبتمبر|اكتوبر|نوفمبر|ديسمبر|tomorrow|today|sunday|monday|tuesday|wednesday|thursday|friday|saturday|january|february|march|april|may|june|july|august|september|october|november|december)/iu.test(
+            patientText,
+          );
+        if (held && aboutHeldOnly) {
+          const clocks = reply.match(/\d{1,2}[:.]\d{2}/g) ?? [];
+          const heldClock = held.start_at.slice(11, 16);
+          const distinct = new Set(clocks.map((c) => c.replace(".", ":")));
+          if (distinct.size >= 2 && !distinct.has(heldClock)) {
+            const lang = /[\u0600-\u06FF]/.test(String(inbound.msgText ?? "")) ? "ar" : "en";
+            reply = heldTimeAsk(held.start_at, lang);
+          }
+        }
+      }
+      // The last gate also owns the duplicate rule (2026-12-15): whatever path composed the line, the
+      // patient never reads the same sentence twice in a row. Tracked here because this is the one
+      // place every reply passes through, and because the per-turn context is rewritten mid-turn.
+      if (typeof reply === "string" && reply.trim()) {
+        const key = `${logClinicId}:${msg.phone.replace(/@.*$/, "")}`;
+        const previous = lastSentLine.get(key);
+        // The engine's own honest lines may repeat: after two failed turns the only true thing to say
+        // is the same apology, and dressing it up would be worse (2026-12-15).
+        const honestLine = /حدث خطأ مؤقت|مقدرتش أوصل سؤالك|something went wrong|couldn't reach the clinic team/i.test(reply);
+        if (!textTurnMeta.engineAuthored && previous && previous === reply.trim() && !honestLine) {
+          reply = /[\u0600-\u06FF]/.test(reply) ? `معلش، أوضح تاني: ${reply}` : `To be clear: ${reply}`;
+        }
+        lastSentLine.set(key, reply.trim());
+        if (lastSentLine.size > 5000) lastSentLine.clear();
+      }
       if (typeof reply === "string" && reply.trim()) {
         logMessage(logClinicId, msg.phone.replace(/@.*$/, ""), "out", reply);
+      }
+      // The very last thing before the text leaves the engine: no name question without a hold that
+      // carries a day and a time (2026-12-25, parent - it leaked 3 in 10 on the retry build because
+      // the earlier copy of this gate ran before other rewrites). Every route ends here.
+      {
+        const heldNow = readPendingModelBooking(
+          (getConversationStateAnyForm(msg.phone, logClinicId)?.context as { pendingModelBooking?: unknown } | undefined)
+            ?.pendingModelBooking,
+        );
+        const before = reply;
+        reply = gateNameQuestion(reply, Boolean(heldNow && heldNow.day && heldNow.time), inbound.msgText ?? "");
+        if (reply !== before) textTurnMeta.engineAuthored = true;
+      }
+      // The claim must match the write (2026-12-25, parent): a reply that says the clinic has been
+      // alerted only goes out when a row for this patient was actually written this turn. Otherwise
+      // the sentence is removed - the same rule that made a cancel say what the row says.
+      if (typeof reply === "string" && reply.trim()) {
+        const alertClaim = /(?:حولت استفسارك|أبلغت فريق العيادة|ابلغت فريق العيادة|هيتواصلوا معاك|هيتواصل معاك|تم إبلاغ|تم ابلاغ|فريق العيادة اتبلّغ|فريق العيادة اتبلغ|told the clinic team|alerted the clinic team|the clinic team has been (?:alerted|told)|passed (?:it|this|your message) to the (?:clinic )?team|forwarded (?:it|this|your (?:question|message)) to the team)/iu;
+        if (alertClaim.test(reply)) {
+          const wrote = getDbInstance()
+            .prepare("SELECT COUNT(*) AS n FROM notification WHERE clinic_id = ? AND phone_key(phone) = phone_key(?) AND created_at >= ?")
+            .get(logClinicId, msg.phone.replace(/@.*$/, ""), new Date(Date.now() - 3 * 60_000).toISOString()) as { n: number } | undefined;
+          if (!wrote || Number(wrote.n) === 0) {
+            const kept = reply
+              .split(/(?<=[.!؟?])\s+/u)
+              .filter((sentence) => !alertClaim.test(sentence))
+              .join(" ")
+              .trim();
+            const lang = /[\u0600-\u06FF]/.test(String(inbound.msgText ?? "")) ? "ar" : "en";
+            reply = kept || (lang === "ar" ? "أنا هنا أساعدك. قولّي تحب تعمل إيه." : "I'm here to help. Tell me what you'd like to do.");
+            textTurnMeta.engineAuthored = true;
+          }
+        }
       }
       const body = engineReplySchema.safeParse({ reply });
       res.json(body.success ? body.data : { reply: TEXT_ONLY_NOTICE });

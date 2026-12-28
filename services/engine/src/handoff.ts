@@ -44,9 +44,12 @@ export function shouldAutoResume(
  * here, which is true because the caller writes a staff notification in the same turn.
  */
 export function transientReply(lang: "ar" | "en"): string {
+  // 2026-12-15 (parent): the line must be usable on its own — say the message is held, say the
+  // clinic follows up here, and offer to carry the booking on. It still must not read like a
+  // machine, so no technical wording and no "send it again" (see test/handoff.test.ts).
   return lang === "en"
-    ? "I have passed your message to the clinic team and someone will get back to you here."
-    : "بعتّ رسالتك لفريق العيادة وحد هيرد عليك هنا.";
+    ? "I have your message and it is saved, so nothing is lost. The clinic team will get back to you here, and I will carry on with your booking as soon as I can."
+    : "وصلتني رسالتك وسجلتها، ومش هتضيع. فريق العيادة هيرد عليك هنا، وأول ما الدنيا تظبط معايا هكمل معاك الحجز.";
 }
 
 /**
@@ -83,5 +86,13 @@ export function clinicCannotBookYet(lang: "ar" | "en"): string {
  */
 export function wasGlitchReply(text: string | null | undefined): boolean {
   const t = String(text ?? "").trim();
-  return t.length > 0 && (t === transientReply("ar") || t === transientReply("en"));
+  return (
+    t.length > 0 &&
+    (t === transientReply("ar") ||
+      t === transientReply("en") ||
+      // A provider glitch now answers with the honest line rather than the handoff promise
+      // (2026-12-15): both spellings are the glitch.
+      /حدث خطأ مؤقت/.test(t) ||
+      /Something went wrong on my side/.test(t))
+  );
 }

@@ -138,7 +138,8 @@ test("the engine answers a blank LLM reply with the polite retry message and kee
 
   const first = await send("فيه باركينج؟");
   assert.equal(first.status, 200);
-  assert.equal(first.body.reply, transientReply("ar"), "the patient gets a spoken sentence, not an empty body");
+  // 2026-12-15 (parent): the outage answers with the honest retry line, not a handoff promise.
+  assert.match(String(first.body.reply), /حدث خطأ مؤقت/, "the patient gets a spoken sentence, not an empty body");
 
   // The provider recovers: the next turn must be a normal answer, so the chat is still alive.
   mode = "ok";

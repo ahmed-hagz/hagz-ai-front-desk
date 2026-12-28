@@ -23,7 +23,7 @@ import { AppError, ErrorKind } from "./errors.js";
 import type { Clinic, DayKey, Doctor } from "./db/clinic.js";
 import { dayPlan, holidayFor } from "./booking.js";
 import { retrieveTopK, formatRagContext } from "./rag.js";
-import { todayInZone, type SupportedLanguage, t } from "@ai-front-desk/contracts";
+import { todayInZone, engineNowMs, type SupportedLanguage, t } from "@ai-front-desk/contracts";
 import { dateLabel } from "./dateLabel.js";
 import { isValidPatientName } from "./nameValidator.js";
 
@@ -128,6 +128,38 @@ const PROVIDER_DEFAULTS = {
   custom: { base: "https://api.groq.com/openai", model: "openai/gpt-oss-120b", fallback: "openai/gpt-oss-20b" },
 } as const;
 
+/** Resolve the single configured target for tool-calling turns. Never infer a key's provider. */
+export function resolveModelTurnProvider(env: NodeJS.ProcessEnv = process.env):
+  | { ok: true; provider: string; url: string; key: string; model: string }
+  | { ok: false; provider: string; reason: string } {
+  const provider = env.LLM_PROVIDER?.trim().toLowerCase() || "unset";
+  const fail = (reason: string) => ({ ok: false as const, provider, reason });
+  if (provider === "unset") return fail("LLM_PROVIDER is required for model-first turns");
+  const defaults = provider === "groq" || provider === "gemini" ? PROVIDER_DEFAULTS[provider]
+    : provider === "nvidia" || provider === "vercel" ? CHAIN_PROVIDERS[provider] : undefined;
+  if (!defaults && provider !== "custom") return fail("unsupported LLM_PROVIDER");
+  const base = env.LLM_BASE_URL?.trim() || defaults?.base;
+  const model = env.LLM_MODEL?.trim() || defaults?.model;
+  const key = env.LLM_API_KEY?.trim();
+  if (!base) return fail("LLM_BASE_URL is required for this provider");
+  if (!model) return fail("LLM_MODEL is required for this provider");
+  if (!key) return fail("LLM_API_KEY is required for this provider");
+  try {
+    const parsed = new URL(base);
+    const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
+    if (parsed.username || parsed.password || parsed.search || parsed.hash ||
+        (parsed.protocol !== "https:" && !(provider === "custom" && loopback && parsed.protocol === "http:"))) {
+      return fail("LLM_BASE_URL must be HTTPS, or an explicit custom loopback URL");
+    }
+    if (defaults && parsed.origin !== new URL(defaults.base).origin) {
+      return fail("LLM_BASE_URL does not match LLM_PROVIDER; configure a proxy as custom");
+    }
+    return { ok: true, provider, url: chatCompletionsUrl(base, provider), key, model };
+  } catch {
+    return fail("LLM_BASE_URL is not a valid URL");
+  }
+}
+
 const DEFAULTS = PROVIDER_DEFAULTS[LLM_PROVIDER as keyof typeof PROVIDER_DEFAULTS] ?? PROVIDER_DEFAULTS.groq;
 
 export const DEFAULT_LLM_BASE = process.env.LLM_BASE_URL ?? DEFAULTS.base;
@@ -191,7 +223,11 @@ export const FALLBACK_REPLY = "حدث خطأ مؤقت، حاول تاني بعد
 export const ESCALATE_REPLY = "هحولك لموظف";
 
 export function getFallbackReply(lang: SupportedLanguage = "ar"): string {
-  return t("errors.temporary", undefined, lang);
+  // The line a clinic is willing to have said on its behalf (2026-12-25, parent): no system wording,
+  // the message is held, and a booking is still offered.
+  return lang === "en"
+    ? "Sorry, something went wrong on my side just now. I have your message and it is not lost. Would you like me to book you the nearest appointment?"
+    : "معلش، حصلت مشكلة عندي دلوقتي. رسالتك وصلتني ومش هتضيع. تحب أحجزلك أقرب ميعاد؟";
 }
 
 export function getEscalateReply(lang: SupportedLanguage = "ar"): string {
@@ -1062,7 +1098,13 @@ export function renderAvailableSlots(
         if (list.length === 0) continue;
         const endH = formatTime12h(buckets[period][buckets[period].length - 1].end_at);
         parts.push(`  - أقرب مواعيد متاحة في الفترة ${periodLabels[period].name}: من ${list[0]} حتى ${endH}`);
-        parts.push(`    [بيانات تحقق داخلية للنظام فقط - ممنوع كتابة هذه القائمة للمريض نهائياً]: ${list.join(", ")}`);
+        // The full per-period list used to be sent as "internal verification data" and cost ~52
+        // characters a slot, which made the slot block 42% of a 13,600-character prompt — 4,049
+        // prompt tokens a booking turn, about two turns a minute against an 8,000 TPM free tier
+        // (measured 2026-12-15, scripts/provider-load.ts). The model was forbidden to print it and
+        // the engine, not the model, checks a named time (see namedSlotContext), so the list bought
+        // nothing and is not sent. The first three times of each period still are: that is what the
+        // model is allowed to offer.
         parts.push(`    - أول ٣ مواعيد متاحة في الفترة دي، اعرضها لما المريض يطلب ${periodLabels[period].ask}: ${list.slice(0, 3).join("، ")}`);
       }
     }
@@ -1090,11 +1132,13 @@ export function renderAvailableSlots(
 
   // Flat Slot[] fallback (for legacy calls and unit tests)
   if (lang === "en") {
+    // The ISO range on every line was the English prompt's fat (2026-12-15): a real English booking
+    // turn measured ~4,400 tokens against the Arabic branch's ~3,200, and the bracketed
+    // "[2026-12-16T09:00:00 to ...]" on each of fifteen lines is derivable from the time the model is
+    // given. Times only, same as the Arabic branch.
     const lines = slots
       .slice(0, 15)
-      .map(
-        (s, i) => `  ${i + 1}. ${formatTime12h(s.start_at, "en")} [${s.start_at} to ${s.end_at}]`
-      )
+      .map((s, i) => `  ${i + 1}. ${formatTime12h(s.start_at, "en")}`)
       .join("\n");
     return [
       "",
@@ -1167,7 +1211,7 @@ function getWallClockContext(
   statusText: string;
 } {
   const tz = clinic.tz || "Africa/Cairo";
-  const now = new Date();
+  const now = new Date(engineNowMs());
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone: tz,
     hour: "numeric",
@@ -1937,12 +1981,48 @@ export function stripBookingOffer(reply: string): string {
   return /[.؟!]$/.test(joined) ? joined : `${joined}.`;
 }
 
-export function ensureTakenClause(reply: string, timeLabel: string): string {
+/**
+ * The clinic is never described as having nobody who can help (2026-12-15, final acceptance).
+ *
+ * Live: «عذرًا، لا يوجد أخصائي في العيادة يتخصص في علاج الضرس.» for a molar question at a clinic
+ * with a dentist. A patient reads that as "go elsewhere", and it is not the clinic's own claim: the
+ * model invented a specialty limit the clinic never stated. The honest answer names the doctors the
+ * clinic actually has, with their listed specialties, and offers a visit — never a capability the
+ * clinic has not got, and never a refusal of one it has.
+ */
+const NO_SPECIALIST_AR =
+  /(?:لا يوجد|لا توجد|مفيش|مافيش|ما في)\s*(?:لدينا\s*)?(?:أي\s*)?(?:أخصائي|اخصائي|طبيب|دكتور|متخصص)/u;
+const NO_SPECIALIST_EN =
+  /(?:there (?:is|are) no|we (?:don'?t|do not) have (?:a|any)|no)\s+(?:specialist|dentist|doctor|physician)/i;
+
+export function replaceNoSpecialistClaim(
+  reply: string,
+  doctors: Array<{ name?: string | null; specialty?: string | null }>,
+  lang: "ar" | "en" = "ar",
+): string {
+  const text = String(reply ?? "");
+  if (!text.trim()) return text;
+  const claimsNone = NO_SPECIALIST_AR.test(text) || NO_SPECIALIST_EN.test(text);
+  if (!claimsNone) return text;
+  const listed = (doctors ?? [])
+    .filter((d) => d && d.name)
+    .map((d) => (d.specialty ? `${d.name} (${d.specialty})` : String(d.name)));
+  if (listed.length === 0) return text;
+  const who = listed.join(lang === "en" ? ", " : "، ");
+  return lang === "en"
+    ? `The clinic's doctors are ${who}. Would you like me to book you a check-up so they can take a look?`
+    : `العيادة فيها ${who}. تحب أحجزلك كشف وتشوف رأيهم؟`;
+}
+
+export function ensureTakenClause(reply: string, timeLabel: string, lang: "ar" | "en" = "ar"): string {
   const text = String(reply ?? "").trim();
   const label = String(timeLabel ?? "").trim();
   if (!text || !label) return text;
   if (/محجوز|مش متاح|مش متاحة|غير متاح|اتحجز|محدش|taken|not available|booked/i.test(text)) return text;
-  return `الساعة ${label} محجوزة. ${text}`;
+  // The clause is written in the patient's language (2026-12-15): an English patient was answered
+  // «الساعة 5:30 PM محجوزة. Wednesday evening the first three openings are…» - two languages in one
+  // sentence, which reads as a machine talking to itself.
+  return lang === "en" ? `${label} is taken. ${text}` : `الساعة ${label} محجوزة. ${text}`;
 }
 
 /**
@@ -2165,7 +2245,14 @@ export async function askLLM(
   const { deadline } = budget;
   let tokenCapHit = false;
   let proseReasked = false;
+  // A completion cut off at max_tokens parses as broken JSON and used to reach the patient as the
+  // glitch line. The live night of 2026-12-15 showed the failure concentrated on the booking turns,
+  // whose request is ~4k prompt tokens and whose reply JSON is the longest one we ask for. One
+  // retry with a doubled completion budget costs a call; a glitch costs the clinic a patient.
+  let tokenBoost = 0;
+  let lengthRetried = false;
   const waitAttempts = new Map<Target, number>();
+  const serverErrorRetries = new Map<Target, number>();
   const tryCall = async (target: Target, maxAttempts: number): Promise<LlmReply | null> => {
     const remaining = deadline - Date.now();
     if (remaining <= 0 || budget.attempts >= maxAttempts) return null;
@@ -2180,9 +2267,11 @@ export async function askLLM(
     } else {
       delete body.reasoning_effort;
     }
+    if (tokenBoost > 0) body.max_tokens = Math.max(body.max_tokens, tokenBoost);
 
     const controller = new AbortController();
-    const timeoutMs = Math.max(1, Math.min(LLM_TIMEOUT_MS, remaining, groqKey && target === primary ? 8_000 : remaining));
+    const primaryCap = boundedInteger(process.env.LLM_PRIMARY_TIMEOUT_MS, 8_000, 1_000, 45_000);
+    const timeoutMs = Math.max(1, Math.min(LLM_TIMEOUT_MS, remaining, groqKey && target === primary ? primaryCap : remaining));
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
@@ -2225,6 +2314,18 @@ export async function askLLM(
           );
           return null;
         }
+        // One retry on a 5xx before anything reaches the patient (2026-12-25, parent: a Gemini 503
+        // reached a patient as the glitch line twice in eight calls). A server error is not a rate
+        // limit, so it does not wait for Retry-After.
+        if (res.status >= 500) {
+          const seen = serverErrorRetries.get(target) ?? 0;
+          if (seen < 1 && budget.attempts < maxAttempts && Date.now() + 400 < deadline) {
+            serverErrorRetries.set(target, seen + 1);
+            logger.info({ provider: target.provider, model: modelName, status: res.status }, "llm: retrying after a server error");
+            await new Promise((r) => setTimeout(r, 400));
+            return tryCall(target, maxAttempts);
+          }
+        }
         const transient = res.status === 429 || res.status >= 500;
         if (transient) {
           const isTokenCap = /tokens per minute|\(TPM\)|"type"\s*:\s*"tokens"/i.test(errText);
@@ -2247,7 +2348,7 @@ export async function askLLM(
       }
 
       const raw = (await res.json()) as {
-        choices?: Array<{ message?: { content?: unknown } }>;
+        choices?: Array<{ message?: { content?: unknown }; finish_reason?: string }>;
         usage?: { prompt_tokens?: number; completion_tokens?: number };
       };
       lastUsage = {
@@ -2255,6 +2356,36 @@ export async function askLLM(
         promptTokens: Number(raw?.usage?.prompt_tokens ?? 0),
         completionTokens: Number(raw?.usage?.completion_tokens ?? 0),
       };
+      const finishReason = String(raw?.choices?.[0]?.finish_reason ?? "");
+      // The numbers that decide whether a turn can fit at all: the live night of 2026-12-15 could
+      // not be diagnosed from our logs, because neither the request size nor the finish reason was
+      // ever written down. One line per attempt answers it next time.
+      logger.info(
+        {
+          provider: target.provider,
+          model: modelName,
+          promptTokens: lastUsage.promptTokens,
+          completionTokens: lastUsage.completionTokens,
+          maxTokens: body.max_tokens,
+          finishReason,
+          attempt: budget.attempts,
+        },
+        "llm: completion",
+      );
+      if (finishReason === "length") {
+        const nextBoost = Math.min(2_000, Math.max(800, Number(body.max_tokens) * 2));
+        if (!lengthRetried && budget.attempts < maxAttempts && Date.now() < deadline) {
+          lengthRetried = true;
+          tokenBoost = nextBoost;
+          logger.warn(
+            { model: modelName, completionTokens: lastUsage.completionTokens, maxTokens: body.max_tokens, nextBoost },
+            "llm: completion cut off at max_tokens — retrying once with a larger budget",
+          );
+          clearTimeout(timer);
+          return tryCall(target, maxAttempts);
+        }
+        logger.warn({ model: modelName, completionTokens: lastUsage.completionTokens }, "llm: still truncated after the larger budget");
+      }
       const content: unknown = raw?.choices?.[0]?.message?.content;
       if (typeof content !== "string") {
         logger.warn({ model: modelName }, "llm: empty message content");
@@ -2330,10 +2461,27 @@ export async function askLLM(
       }
       return enforceNoFalseBooking(reply, lang);
     } catch (err) {
-      if (err instanceof Error && err.name === "AbortError") {
+      const aborted = err instanceof Error && err.name === "AbortError";
+      if (aborted) {
         logger.warn({ model: modelName, timeoutMs }, "llm: timeout");
       } else {
         logger.error({ model: modelName, errorType: err instanceof Error ? err.name : "unknown" }, "llm: request failed");
+      }
+      // A timeout or a dropped connection is a transient failure like a 5xx, and it used to end the
+      // turn on the first try: the live night of 2026-12-15 showed six turns in six reaching the
+      // patient as «حصلت مشكلة عندي» while the provider answered a direct call fine. It is retried
+      // with backoff here, and the chain then moves to the next provider if there is one.
+      const waited = waitAttempts.get(target) ?? 0;
+      const waitMs = retryDelayMs(new Response(null, { status: 503 }), "", waited, Date.now());
+      if (
+        waited < Math.max(1, LLM_RATE_LIMIT_WAITS) &&
+        budget.attempts < maxAttempts &&
+        Date.now() + waitMs + 500 < deadline
+      ) {
+        waitAttempts.set(target, waited + 1);
+        logger.info({ provider: target.provider, model: modelName, waitMs, attempt: budget.attempts, aborted }, "llm: retrying after a timeout or a dropped connection");
+        await new Promise((r) => setTimeout(r, waitMs));
+        return tryCall(target, maxAttempts);
       }
       return null;
     } finally {
