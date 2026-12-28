@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS clinic (
   holidays       TEXT    NOT NULL DEFAULT '[]',  -- JSON: [{date:'YYYY-MM-DD', to?:'YYYY-MM-DD', reason?}] one-off closures
   breaks         TEXT    NOT NULL DEFAULT '[]',  -- JSON: [{start:'HH:MM', end:'HH:MM', days?:['sun',...]}] daily breaks
   min_lead_minutes   INTEGER NOT NULL DEFAULT 0, -- same-day cutoff: a slot must start at least N minutes from now
+  alert_phone        TEXT NOT NULL DEFAULT '', -- the number the owner is alerted on; never the clinic's own line
   booking_horizon_days INTEGER NOT NULL DEFAULT 0  -- 0 = no limit; N = offer at most N days ahead
 );
 
@@ -287,3 +288,30 @@ CREATE TABLE IF NOT EXISTS message_log (
 
 CREATE INDEX IF NOT EXISTS idx_message_log_clinic
   ON message_log (clinic_id, at);
+
+
+-- Queue mode (2026-12-21). A clinic that runs on turns instead of appointments gives a patient a
+-- number for the day and an approximate arrival time computed from the queue itself. One number
+-- per patient per day, unique per clinic and day, so two patients at the same second cannot share
+-- one. Tickets never carry over: a ticket belongs to the day it was issued.
+CREATE TABLE IF NOT EXISTS queue_ticket (
+  id          TEXT PRIMARY KEY,
+  clinic_id   INTEGER NOT NULL REFERENCES clinic(id),
+  day         TEXT    NOT NULL,                  -- clinic-local YYYY-MM-DD
+  number      INTEGER NOT NULL,                  -- 1, 2, 3 ... per clinic per day
+  phone       TEXT    NOT NULL,
+  name        TEXT,
+  status      TEXT    NOT NULL CHECK (status IN ('waiting','called','in_service','done','missed','dropped')),
+  estimate_at TEXT,                              -- clinic-local HH:MM given at issue, for the record
+  called_at   TEXT,                              -- UTC ISO-8601
+  started_at  TEXT,
+  finished_at TEXT,
+  created_at  TEXT    NOT NULL,
+  updated_at  TEXT    NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_ticket_number
+  ON queue_ticket (clinic_id, day, number);
+
+CREATE INDEX IF NOT EXISTS idx_queue_ticket_open
+  ON queue_ticket (clinic_id, day, status, number);
