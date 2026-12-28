@@ -1,0 +1,108 @@
+{
+  "portal": {
+    "login": {
+      "title": "Log In",
+      "subtitle": "Welcome to the clinic dashboard",
+      "email": "Email Address",
+      "password": "Password",
+      "submit": "Sign In",
+      "remember": "Remember me",
+      "logout": "Log Out",
+      "invalidCredentials": "Invalid email or password"
+    },
+    "nav": {
+      "dashboard": "Dashboard",
+      "appointments": "Appointments",
+      "doctors": "Doctors",
+      "services": "Services & Pricing",
+      "workingHours": "Working Hours",
+      "qr": "WhatsApp Link",
+      "settings": "Settings"
+    },
+    "appointments": {
+      "title": "Appointments Log",
+      "subtitle": "Monitor and manage clinic patient appointments",
+      "today": "Today's Appointments",
+      "upcoming": "Upcoming Appointments",
+      "past": "Past Appointments",
+      "search": "Search by name or phone...",
+      "filterDate": "Filter by date",
+      "filterStatus": "Status",
+      "patient": "Patient",
+      "doctor": "Doctor",
+      "phone": "Phone Number",
+      "date": "Date",
+      "time": "Time",
+      "status": "Status",
+      "service": "Service",
+      "actions": "Actions",
+      "export": "Export CSV",
+      "empty": "No appointments recorded yet",
+      "totalCount": "Total Appointments: {{count}}",
+      "statuses": {
+        "scheduled": "Scheduled",
+        "confirmed": "Confirmed",
+        "completed": "Completed",
+        "cancelled": "Cancelled",
+        "no_show": "No Show"
+      }
+    },
+    "qr": {
+      "title": "Connect WhatsApp Account",
+      "scanPrompt": "Scan the QR code via WhatsApp to link your clinic",
+      "statusConnected": "WhatsApp is connected and active",
+      "statusConnecting": "Connecting to WhatsApp...",
+      "statusDisconnected": "WhatsApp disconnected — please scan QR",
+      "refresh": "Refresh QR",
+      "disconnect": "Disconnect"
+    },
+    "clinic": {
+      "name": "Clinic Name",
+      "address": "Address",
+      "phone": "Phone Number",
+      "slotDuration": "Consultation Duration (minutes)",
+      "minutes": "{{count}} minutes",
+      "saveSuccess": "Settings saved successfully"
+    },
+    "common": {
+      "save": "Save",
+      "cancel": "Cancel",
+      "delete": "Delete",
+      "edit": "Edit",
+      "loading": "Loading...",
+      "success": "Operation completed successfully",
+      "error": "An unexpected error occurred",
+      "language": "Language",
+      "langAr": "العربية",
+      "langEn": "English",
+      "dir": "ltr",
+      "currency": "EGP"
+    }
+  },
+  "bot": {
+    "welcome": "Welcome to {{clinicName}}, how may I assist you today?",
+    "welcomeBack": "Welcome back {{name}} to {{clinicName}}",
+    "booking": {
+      "confirm": "Your appointment has been confirmed, {{name}}.\n• Time: {{time}} ({{date}})\n• Doctor: Dr. {{doctorName}}\n• Price: {{price}}\n• Address: {{address}}\nWe wish you great health.",
+      "cancelled": "Your appointment has been cancelled successfully. Let us know whenever you wish to book again.",
+      "rescheduled": "Your appointment has been rescheduled to {{time}} ({{date}}).",
+      "slotTaken": "Unfortunately this slot is no longer available. Would you like another time?",
+      "askName": "May I have your full name to confirm the booking?",
+      "askTime": "What time would be best for you?",
+      "notAvailable": "The requested time is currently not available.",
+      "confirmedAttendance": "Thank you for confirming your attendance! We look forward to seeing you."
+    },
+    "slots": {
+      "summary": "Available slots for tomorrow ({{date}}):\n• Morning: {{morningStart}} to {{morningEnd}}\n• Evening: {{eveningStart}} to {{eveningEnd}}\nWould you prefer morning or evening? Or let us know your preferred time."
+    },
+    "reminders": {
+      "message": "Reminder from {{clinicName}} 📌 You have an appointment on {{date}} at {{time}} 📍 {{address}} — To confirm reply \"confirm\", or reply here to reschedule or cancel."
+    }
+  },
+  "errors": {
+    "temporary": "A temporary error occurred, please try again shortly.",
+    "escalate": "Connecting you with clinic staff.",
+    "slotTaken": "Unfortunately this slot was just booked. Would you like another time?",
+    "closed": "The clinic is closed at this time."
+  }
+}

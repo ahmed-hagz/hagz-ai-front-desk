@@ -75,7 +75,23 @@ export function naiveToUtc(naive: string, timeZone: string): string {
  * Today's clinic-local calendar day as "YYYY-MM-DD" in `timeZone` — the day key the slot
  * grid is built from (FR-003 injection). Defaults to the real clock; tests inject `atMs`.
  */
-export function todayInZone(timeZone: string, atMs: number = Date.now()): string {
+/**
+ * A clock a test can pin (2026-12-16). The engine read the wall clock everywhere, so a fixture that
+ * computed "tomorrow" at start and then drove day-relative messages could pass at 23:58 and fail at
+ * 00:01 with no code change - it cost a diagnosis a round. A test sets this once and both sides (the
+ * engine and the fixture's own expectations) see the same now.
+ */
+let pinnedNowMs: number | null = null;
+
+export function setEngineNow(at: Date | number | null): void {
+  pinnedNowMs = at === null ? null : at instanceof Date ? at.getTime() : at;
+}
+
+export function engineNowMs(): number {
+  return pinnedNowMs ?? Date.now();
+}
+
+export function todayInZone(timeZone: string, atMs: number = engineNowMs()): string {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone,
     year: "numeric",
